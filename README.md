@@ -46,30 +46,45 @@ The last full backup timestamp advances only after both database copies and the 
 
 WhatsApp dual-upload videos share one player in chat, search and Files Vault. The browser chooses HD when supported and falls back to the compatible version if HEVC is unavailable or opens as audio only. Both downloads are available. Grouping is display-only: the archive retains both message IDs, original files and transcript links, without transcoding. Older uploads without a parent key require complementary WhatsApp video markers and an unambiguous match; timestamps alone never group videos.
 
-## Private Spaces development milestone 2
+## Private Spaces development milestone 3
 
 Choose **Spaces** between Groups and Files Vault. Open **Inbox** or choose **New space**. On a phone, Back returns to the list. A private space works with WhatsApp disconnected. Anyone with archive access can read it. Saving here uses only the archive. **You (Notes)** remains a WhatsApp conversation.
 
 - Write a note and choose **Save**. Shift+Enter inserts a line break. Use the entry’s three-dot button to reply, copy text or a link, pin, edit or permanently delete. Unsent Space text is never stored as a draft.
+- Attach one or more files with the paperclip, paste a screenshot or drop files onto the conversation. Choose **Save** to upload. A caption applies to every file in that selection. Each file can be up to 100 MiB. After a partial save, retry the remaining files in the composer. Leaving a space discards unsaved text and file selections.
 - Choose the checklist icon beside the note field. The title is optional. Paste multiple lines into an item, press Enter to add a row, or use the arrows to reorder. Save to keep changes. Checking an item saves immediately and hides it. Select **Show completed (N)** to expand the list and uncheck an item in its original order. When all items are checked the title and **Completed ✓** remain visible.
-- Use **Checklists**, **Pinned**, or the search icon to filter the current space. Search includes collapsed items and reveals matching rows. The calendar filters by date in India.
-- Select the name or information icon for **Space Info**. It shows the creation date, entry count and access to pinned entries. Edit the icon or name, pin, archive or restore a space here. Inbox always keeps its name and cannot be archived or deleted. Optional hashtags must be unique across active and archived spaces. Clear the field to remove one. Message routing is deferred.
+- Filter by **Checklists**, **Pinned**, **Media** or **Documents**. Search includes captions, original filenames, personal notes, available references and collapsed checklist items. Matching checklist rows expand. The calendar filters by date in India.
+- Select the name or information icon for **Space Info**. It shows the creation date, entry count and access to media, documents and pinned entries. Edit the icon or name, pin, archive or restore a space here. Inbox always keeps its name and cannot be archived or deleted. Optional hashtags must be unique across active and archived spaces. Clear the field to remove one. Message routing is deferred.
 - Open clients refresh through the existing event stream and resync on reconnect. Changes from another client can make an editor stale. If a save conflicts, reopen the latest entry before applying your changes.
 
-Attachment retention, message saves, the shared action menu and picker, routing and unified search remain later work.
+### Saving from the archive
+
+The message save API is available for integration. The shared menu, destination picker, batch operations and routing are deferred to milestone 4. Unified search comes later.
+
+- Direct chats and You (Notes) default to references. **View original** explicitly opens the real conversation. A reference follows source edits and verified contact merges. If the message is removed or its chat deleted, the reference shows **Original unavailable** and loses its source text, file and search matches. The personal note remains editable, even after the address is reused.
+- A direct save can request an independent copy. The server always makes group saves independent. The snapshot preserves the original sender, conversation, date, text and file metadata separately from the save time and editable personal note. A move keeps the same entry. A copy gets its own link and editable note. Repeated saves can share one verified physical file. Deleting the last owner schedules cleanup of that file only.
+- **Copy pending** means the original is still required. Group expiry holds the affected group when its expiring rows include a pending copy. Permanent chat deletion returns 409 until capture succeeds or all pending owners are removed. **Saved locally** means verified bytes are in the private outbox. Downloads can continue while the upload is pending. Transfer failures retry automatically with backoff from five seconds up to one hour. Choose **Retry now** for an earlier attempt. An unavailable archive attachment must be archived successfully before starting a new independent save.
 
 ### Private Spaces API
 
-- Read `GET /api/spaces` or `?archived=1`. Use `before=<space ID>` for the next page. Read `GET /api/spaces/<space ID>/entries` with optional `before` or `after` entry ID. Filters include `category=checklists`, `category=pinned`, `q` and `day=YYYY-MM-DD` (IST). Pages contain up to 100 records. Entry history is chronological.
+- Read `GET /api/spaces` or `?archived=1`. Use `before=<space ID>` for the next page. Read `GET /api/spaces/<space ID>/entries` with optional `before` or `after` entry ID. Filters include `category=checklists`, `category=pinned`, `category=media`, `category=documents`, `q` and `day=YYYY-MM-DD` (IST). Pages contain up to 100 records. Entry history is chronological.
 - `GET /api/spaces/entries/<entry ID>` returns the current space, entry and up to 25 neighbors on each side. Use the returned relative `link` including its fragment to open a highlighted entry. Moving retains its link and creation time. A copy starts unpinned with a new ID and creation time. Deleted links return 404.
 - Write JSON to `POST /api/spaces` with `X-Archive-Action: spaces` and a fresh 32-character lowercase hex `X-Archive-Operation` token per action. Retry identical requests with the same token to recover the resulting ID. Fetch the latest record after a write. Existing targets require the current integer `version`. Reload on conflict.
 - Use `action` equal to `create-space` (name and optional icon), `update-space` (space_id and changes to name, icon, hashtag, pinned or archived), or `delete-space` (space_id). Inbox has ID `inbox`. Its name, active state and identity are protected.
 - Use `create-entry` (space_id, text, optional reply_to), `update-entry` (entry_id and text or pinned), `copy-entry` or `move-entry` (entry_id, destination space ID in `destination`), or `delete-entry` (entry_id). Text supports multiple lines within 16,000 UTF-16 units and the existing 32 KiB JSON limit. Pin and archive changes take booleans. Both deletes require `confirm` equal to the target ID. Deleting a space permanently removes its entries.
 - `create-checklist` takes space_id, optional title in text, optional reply_to and an items array of objects with text. `update-checklist` takes entry_id, version and the ordered items. Include each retained item's id. Omit the id on new items. `check-item` takes entry_id, version, item_id and a boolean checked. Editors preserve existing checked states. Each list supports 1–200 items, up to 2,000 UTF-16 units each and 16,000 total within the JSON limit.
+- `save-message` takes `space_id`, `chat_id`, `incarnation`, `msg_id`, optional boolean `independent` and optional `note`. Read `entry.source` for display metadata, `entry.original` for the current chat identity and `entry.text` for the personal note. `update-note` takes `entry_id`, `version` and `note`. An empty note clears it. `retry-copy` takes `entry_id` and `version`. A fresh operation token always represents a separate save.
+- `POST /api/spaces/upload` takes raw `application/octet-stream` bytes and the same action and operation headers. Set `X-Space-File` to URI-encoded JSON with `space_id`, `name` and optional `mime`, `caption` (up to 1,024 UTF-16 units) and `reply_to`. Use one request per file. Use `update-entry` to edit its caption. `GET /api/spaces/files/<entry ID>` supports ranges, original download names and `?inline=1` for supported previews. `GET /api/spaces/files.zip?ids=<comma-separated entry IDs>` streams up to 100 files within the existing ZIP size limit.
 
-**Recovery.** Startup adds `spaces`, `space_entries`, `space_operations` and `checklist_items` to the existing SQLite archive transactionally and seeds one Inbox. Existing WhatsApp tables and indexes keep their keys. Verified database backups include the private rows and retry records. Milestone 1 databases gain a nullable hashtag and ordered checklist items on first startup. Restore validation accepts pre-Spaces and milestone 1 archives and checks upgraded snapshots for Inbox, entry and item ownership. Older snapshots can retain previously deleted text. Database snapshots exclude browser drafts and media bytes. Files awaiting upload need separate protection.
+### Storage and recovery
 
-Before any separately authorized upgrade, preserve a consistent recovery point, session and outstanding local data. Rehearse on an isolated copy and check Inbox, entry links, existing search and outstanding jobs. Roll back only to compatible code with the writer stopped, keeping the current database and queues intact. The December code ignores these tables. Milestone 1 cannot display or edit checklists correctly. Test rollback on an isolated copy first. Leave them in place for a subsequent upgrade. This change adds files and changes the validator, so the existing replacement-only updater cannot apply it. Never run the installer for an ordinary update.
+Startup adds `space_sources` and `space_assets` alongside `spaces`, `space_entries`, `space_operations` and `checklist_items` in the same SQLite database. Migrations are transactional and repeatable. The asset row stores the durable job and verification data. Its owners are the entries linked through `space_sources`. `GET /api/status` includes pending and retrying counts under `spaceStorage`.
+
+The worker streams bytes into `DATA_DIR/space_outbox` and verifies them before releasing the source hold. It uploads under `Spaces/Attachments/YYYY/MM/<asset ID>` relative to the configured archive root. Space renames and moves leave the physical file in place. The worker verifies destination identity, size and digest before dropping the local copy. Missing, duplicate or conflicting identities can leave work pending. Preserve the files and investigate ownership before any manual intervention.
+
+Verified database backups include metadata, ownership and outstanding jobs. Restore validation accepts older archives and checks upgraded backups for Inbox, entry, checklist and asset consistency. **Database snapshots exclude media bytes and browser drafts.** If a pending upload loses its staged file, the worker protects an available original and can recapture it against the recorded digests. Without the original, staged bytes or a verified upload, the file cannot be recovered. Historic snapshots may retain deleted content.
+
+Before a separately authorized upgrade, preserve a consistent database, session, both outboxes and all outstanding work. Rehearse on an isolated copy and verify Inbox, direct links, search, downloads and job recovery. Keep the sole writer stopped during cutover or rollback. Older code cannot honor copy holds or drain these jobs. Roll back only to a tested compatible build, retaining the current data and queues. The replacement-only updater cannot install these new paths. Do not run the installer for an ordinary update.
 
 ## Choosing a new VM
 
@@ -166,6 +181,9 @@ Google Drive/
     │       ├── Transcripts/
     │       │   └── WhatsApp Chat - Project Group-2026-11.md
     │       └── Media/
+    │
+    ├── Spaces/
+    │   └── Attachments/YYYY/MM/<asset ID>
     │
     ├── _System/
     │   └── Chat_Index.md             <- Master contact & folder table for Gemini search

@@ -1,5 +1,5 @@
 // Private views share the archive event stream but never enter the chat composer.
-window.archiveSpaces = function({isMobile, toast, copy}) {
+window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syncPhoto}) {
   const $ = id => document.getElementById(id);
   const app = $('app'), dialog = $('space-dialog'), list = $('space-list');
   const timeline = $('space-history'), input = $('space-input'), thread = $('space-thread');
@@ -11,6 +11,8 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
   const positions = new Map();
   let lastView, restoreTop, rendered, focusItem;
   let request = 0, selection = 0, refreshTimer, controller, busy = false;
+  let staged = [], uploading = false, origins = new Set();
+  const operation = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
     if (cls) node.className = cls;
@@ -64,7 +66,7 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
     const view = selection, form = dialog.open && dialog.firstElementChild;
     busy = true;
     $('space-save').disabled = true;
-    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
+    const key = operation();
     const post = () => api('',{method:'POST',headers:{'Content-Type':'application/json',
       'X-Archive-Action':'spaces','X-Archive-Operation':key},body:JSON.stringify(body)});
     try {
@@ -85,7 +87,10 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
   function changed() {
     if (!active) return;
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(()=>{ if (!busy) refresh(); },80);
+    refreshTimer = setTimeout(()=>{ if (!busy || uploading) refresh(); },80);
+  }
+  function sourcesChanged(ids) {
+    if (selected && (query.value || category !== 'all' || ids.some(id=>origins.has(id)))) changed();
   }
   function remember(push=false) {
     const state = {waSpace:{id:selected,archived}};
@@ -113,6 +118,9 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
     selection++;
     selected = id;
     space = reply = null;
+    clearFiles();
+    origins.clear();
+    syncPhoto([]);
     expanded.clear();
     resetFilters();
     const position = positions.get(id);
@@ -150,6 +158,9 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
     lastView = {id:selected,archived};
     stashPosition();
     active = false;
+    clearFiles();
+    origins.clear();
+    syncPhoto([]);
     selection++;
     controller?.abort();
     clearTimeout(refreshTimer);
@@ -212,7 +223,7 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
       $('space-name').replaceChildren(...identity(space,archived ? 'Private space · Archived' : 'Private space'));
       if (changedSpace && dialog.open && dialog.dataset.mode === 'info') info();
       // Changes elsewhere shouldn't clear selections, focus or expanded rows here.
-      const key = JSON.stringify([filters.toString(),count,page.entries.map(e=>[e.id,e.version,e.reply_target])]);
+      const key = JSON.stringify([filters.toString(),count,page.entries.map(e=>[e.id,e.version,e.reply_target,e.source,e.original])]);
       if (reset || key !== rendered) renderHistory(page.entries,reset);
       rendered = key;
     } catch (err) {
@@ -230,6 +241,8 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
     refresh(true);
   }
   function renderHistory(entries,reset) {
+    origins = new Set(entries.flatMap(e=>e.original ? [e.original.chat_id] : []));
+    syncPhoto(entries);
     const bottom = timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight < 36;
     const y = timeline.scrollTop;
     const nodes = [];
@@ -321,6 +334,89 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
     display(!!reveal || expanded.has(e.id));
     node.append(toggle,completed);
   }
+  function attachment(node,e,file) {
+    const block = el('div','space-file');
+    const label = el(file.url?'a':'span','space-filename');
+    mark(label,file.name);
+    if (file.url) {
+      label.href = file.url;
+      label.download = file.name;
+      label.title = 'Download '+file.name;
+      label.prepend('↓ ');
+      const url = file.url+'?inline=1';
+      if (/^image\/(jpeg|webp|png|gif|avif)$/i.test(file.mime)) {
+        const view = button('',()=>photo(file),'space-photo','View photo');
+        const img = el('img');
+        img.loading = 'lazy';
+        img.alt = 'View photo';
+        img.src = url;
+        view.append(img);
+        block.append(view);
+      } else if (/^(audio|video)\//.test(file.mime)) {
+        const player = el(file.mime.startsWith('audio')?'audio':'video');
+        player.controls = true;
+        player.preload = 'none';
+        player.playsInline = true;
+        player.src = url;
+        block.append(player);
+      } else if (file.mime === 'application/pdf') {
+        const view = el('a','space-view','Open PDF');
+        view.href = url;
+        view.target = '_blank';
+        view.rel = 'noopener noreferrer';
+        block.append(view);
+      }
+    }
+    block.append(label);
+    if (!file.url || file.stage === 'upload') {
+      const status = file.stage === 'capture' ? 'Copy pending · Original required'
+        : file.stage === 'upload' ? 'Saved locally · Upload pending' : 'Attachment unavailable';
+      block.append(el('small','',status+(file.retrying?' · Retrying':'')));
+      if (file.retrying) block.append(button('Retry now',()=>save({
+        action:'retry-copy',entry_id:e.id,version:e.version
+      }),'space-view'));
+    }
+    node.append(block);
+  }
+  function savedContent(node,e) {
+    const src = e.source;
+    if (!src) node.append(el('strong','space-origin','Original unavailable'));
+    else {
+      if (e.kind !== 'attachment') {
+        const stamp = src.timestamp*1000;
+        const heading = el('div','space-origin');
+        const type = e.kind==='reference' ? 'Reference' :
+          ['capture','unavailable'].includes(src.file?.stage) ? 'Copy pending' : 'Independent copy';
+        heading.append(el('strong','',[src.sender,src.conversation].filter(Boolean).join(' · ')),
+          el('small','',type+' · '+date.format(stamp)+' '+time.format(stamp)+' IST'));
+        node.append(heading);
+      }
+      if (src.file) attachment(node,e,src.file);
+      if (src.text) {
+        const text = el('div','space-text');
+        note(text,src.text);
+        node.append(text);
+      }
+      if (e.original) node.append(button('View original',async()=>{
+        const view = selection;
+        const current = ()=>active && view === selection;
+        try {
+          const {entry} = await api('/entries/'+e.id);
+          if (!current()) return;
+          if (entry.space_id !== selected || !entry.original) throw Error();
+          await openOriginal(entry.original,current);
+        } catch {
+          if (current()) { toast('Original unavailable'); refresh(); }
+        }
+      },'space-view'));
+    }
+    if (e.text) {
+      const text = el('div','space-text');
+      if (e.kind !== 'attachment') text.append(el('small','space-annotation','Personal note'));
+      note(text,e.text);
+      node.append(text);
+    }
+  }
   function bubble(e) {
     const row = el('article','msg-row out'), body = el('div','msg-bubble');
     row.dataset.entry = e.id;
@@ -331,7 +427,8 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
       quote.disabled = !e.reply_target;
       body.append(quote);
     }
-    if (e.items) checklist(body,e);
+    if ('source' in e) savedContent(body,e);
+    else if (e.items) checklist(body,e);
     else {
       const text = el('div','space-text');
       note(text,e.text);
@@ -348,7 +445,7 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
     reply = e;
     $('space-reply').hidden = !e;
     if (e) {
-      $('space-reply').replaceChildren(el('span','','Replying to '+(e.text || 'Checklist')),
+      $('space-reply').replaceChildren(el('span','','Replying to '+(e.text || (e.items?'Checklist':'Saved entry'))),
         button('✕',()=>setReply(null),'icon-btn','Cancel reply'));
       input.focus();
     }
@@ -361,9 +458,97 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
       timeline.scrollTop = timeline.scrollHeight;
     });
   }
+  function showFiles() {
+    const strip = $('space-files');
+    strip.hidden = !staged.length;
+    strip.replaceChildren(...staged.map(item=>{
+      const row = el('div','space-staged');
+      const remove = button('✕',()=>{
+        staged = staged.filter(f=>f !== item);
+        showFiles();
+      },'icon-btn','Remove '+item.file.name);
+      remove.disabled = uploading;
+      row.append(el('span','',item.file.name),remove);
+      return row;
+    }));
+    input.placeholder = staged.length ? 'Add a caption' : 'Write a private note';
+    input.maxLength = staged.length ? 1024 : 16000;
+  }
+  function clearFiles() {
+    staged = [];
+    $('space-file-input').value = '';
+    showFiles();
+  }
+  function stageFiles(files) {
+    if (!space || !active || uploading || dialog.open) return;
+    for (const file of files) {
+      if (!file.size || file.size > 100*1024*1024) {
+        toast('Skipped '+file.name+'. Choose a non-empty file up to 100 MB.');
+        continue;
+      }
+      staged.push({file,key:operation()});
+    }
+    showFiles();
+    input.focus();
+  }
+  $('space-attach').onclick = ()=>{if (space && !uploading) $('space-file-input').click();};
+  $('space-file-input').onchange = event=>{
+    stageFiles(event.target.files);
+    event.target.value = '';
+  };
+  thread.ondragover = event=>{if (event.dataTransfer.types.includes('Files')) event.preventDefault();};
+  thread.ondrop = event=>{
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    stageFiles(event.dataTransfer.files);
+  };
+  window.addEventListener('paste',event=>{
+    if (!active || !space || dialog.open || !event.clipboardData?.files.length) return;
+    event.preventDefault();
+    stageFiles(event.clipboardData.files);
+  });
+  async function saveFiles(caption) {
+    if (busy) return;
+    if (caption.length>1024) return error('Use up to 1,024 characters for a caption.');
+    const view = selection, space_id = selected, reply_to = reply?.id;
+    const batch = staged.slice();
+    uploading = busy = $('space-save').disabled = true;
+    showFiles();
+    let current;
+    try {
+      for (current of batch) {
+        // Preserve the token and metadata of an unconfirmed upload. A retry
+        // never resubmits earlier files from a partially completed selection.
+        const {file,key} = current;
+        current.header ??= encodeURIComponent(JSON.stringify({space_id,reply_to,caption,name:file.name,
+          mime:file.type || 'application/octet-stream'}));
+        await api('/upload',{method:'POST',body:file,headers:{'Content-Type':'application/octet-stream',
+          'X-Space-File':current.header,'X-Archive-Operation':key,'X-Archive-Action':'spaces'}});
+        if (selection === view) {
+          staged = staged.filter(item=>item !== current);
+          showFiles();
+        }
+      }
+      if (view === selection) {
+        if (input.value === caption) { input.value = ''; input.style.height = ''; }
+        if (reply_to === reply?.id) setReply(null);
+        resetFilters();
+        timeline.scrollTop = timeline.scrollHeight;
+      }
+    } catch (err) {
+      if (err.status && err.status < 500) current.header = null;
+      if (view === selection) error('Save unconfirmed for '+current.file.name+'. Retry the remaining files.');
+      else toast('Attachment save incomplete. Check the space.');
+    } finally {
+      uploading = busy = $('space-save').disabled = false;
+      showFiles();
+      refresh();
+    }
+  }
   $('space-composer').onsubmit = event=>{
     event.preventDefault();
     const text = input.value;
+    if (space && staged.length) return saveFiles(text);
     if (!text.trim() || !space) return;
     create('create-entry',{text},()=>{
       if (input.value === text) { input.value = ''; input.style.height = ''; }
@@ -442,6 +627,8 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
     body.append(profile);
     if (s.hashtag) body.append(el('strong','space-pin',s.hashtag));
     body.append(el('div','',count+' '+(count === 1?'entry':'entries')),
+      button('Media',()=>{dialog.close(); resetFilters(); filter('media');}),
+      button('Documents',()=>{dialog.close(); resetFilters(); filter('documents');}),
       button('Pinned entries',()=>{dialog.close(); resetFilters(); filter('pinned');}),
       button(s.id === 'inbox'?'Edit icon and hashtag':'Edit space',()=>editSpace(s)),
       button(s.pinned?'Unpin space':'Pin space',()=>update({pinned:!s.pinned})));
@@ -453,21 +640,34 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
   function entryActions(e) {
     const {body} = panel('Entry actions','actions');
     const ref = {entry_id:e.id,version:e.version};
+    const annotated = e.kind === 'reference' || e.kind === 'snapshot';
     const text = [e.text,...(e.items || []).map(i=>(i.checked?'☑ ':'☐ ')+i.text)].filter(Boolean).join('\n');
+    const label = text || e.source?.file?.name || (e.source ? 'Saved entry' : 'Original unavailable');
     const close = fn=>()=>{dialog.close(); fn();};
-    body.append(el('p','space-preview',text.slice(0,120)),
-      button('Reply',close(()=>setReply(e))),
-      button('Copy text',close(()=>copy(text))),
-      button('Copy entry link',close(()=>copy(new URL(e.link,location.href).href,'Entry link copied'))),
+    body.append(el('p','space-preview',(e.kind === 'reference' && !text ? 'Saved reference' : label).slice(0,120)),
+      button('Reply',close(()=>setReply(e))));
+    if (text || e.source?.text) body.append(button('Copy text',close(async()=>{
+      if (!annotated) return copy(text);
+      try {
+        const fresh = (await api('/entries/'+e.id)).entry;
+        const value = [fresh.source?.text,fresh.text].filter(Boolean).join('\n');
+        if (value) copy(value);
+        else error('Original unavailable');
+      } catch { error('Entry unavailable'); }
+    })));
+    body.append(button('Copy entry link',close(()=>copy(new URL(e.link,location.href).href,'Entry link copied'))),
       button(e.pinned?'Unpin':'Pin',()=>save({action:'update-entry',...ref,pinned:!e.pinned},()=>dialog.close())),
-      button('Edit',()=>{
+      button(annotated?'Edit note':e.kind==='attachment'?'Edit caption':'Edit',()=>{
         if (e.items) return editChecklist(e);
-        const text = field('Note',e.text,16000,'textarea');
+        const caption = e.kind === 'attachment';
+        const text = field(caption?'Caption':'Note',e.text,caption?1024:16000,'textarea');
         text.rows = 6;
-        editor('Edit note',()=>save({action:'update-entry',...ref,text:text.value},()=>dialog.close())).append(text);
+        editor(caption?'Edit caption':'Edit note',()=>save(annotated ?
+          {action:'update-note',...ref,note:text.value} : {action:'update-entry',...ref,text:text.value},
+          ()=>dialog.close())).append(text);
         text.focus();
       }),
-      button('Delete permanently',()=>confirmRemoval('Delete entry?','Permanently delete “'+text.slice(0,80)+'”?',
+      button('Delete permanently',()=>confirmRemoval('Delete entry?','Permanently delete “'+(e.kind==='reference'&&!text?'Saved reference':label.slice(0,80))+'”?',
         {action:'delete-entry',...ref,confirm:e.id}),'btn-ghost space-danger'));
   }
 
@@ -577,5 +777,5 @@ window.archiveSpaces = function({isMobile, toast, copy}) {
   }
   window.addEventListener('pageshow',changed);
   document.addEventListener('visibilitychange',()=>{if (!document.hidden) changed();});
-  return {enter,leave,changed,back,key};
+  return {enter,leave,changed,sourcesChanged,back,key};
 };

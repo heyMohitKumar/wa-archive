@@ -68,7 +68,27 @@
   const mobileLayout=window.matchMedia('(max-width:820px), (pointer:coarse) and (max-width:1024px) and (max-height:540px)');
   const isMobile=()=>mobileLayout.matches;
   const liveUI = window.archiveConversation({state,isMobile,toast:showToast,onCanonical:adoptChat,onReceiptUpdate:refreshOpenMessageInfo});
-  const spacesUI = window.archiveSpaces({isMobile,toast:showToast,copy:copyToClipboard});
+  const spacesUI = window.archiveSpaces({isMobile,toast:showToast,copy:copyToClipboard,
+    openOriginal:async (origin,current)=>{
+      const chat=await byId(origin.chat_id);
+      if (!current()) return;
+      if (chat?.chat_id!==origin.chat_id || chat.incarnation!==origin.incarnation) {
+        showToast('Original unavailable');
+        spacesUI.changed();
+        return;
+      }
+      await selectChat(chat,origin.msg_id);
+    },
+    photo:file=>{
+      state.lightboxItems=[{directUrl:file.url+'?inline=1',downloadUrl:file.url,title:file.name,sub:'Private space',space:true}];
+      state.lightboxIndex=0;
+      $('lightbox-modal').classList.remove('hidden');
+      renderLightboxSlide();
+    },
+    syncPhoto:entries=>{
+      const item=state.lightboxItems[state.lightboxIndex];
+      if (item?.space && !entries.some(e=>e.source?.file?.url===item.downloadUrl)) closeLightbox();
+    }});
   const archiveUI=window.archiveTools({state,toast:showToast,loadChats,loadDetails:loadChatDetails,renamedContact,deleted,reloadMessages:()=>loadMessages({isLiveRefresh:true})});
 
   const alerts=window.archiveDesktopAlerts({view:()=>chatStageEl.getClientRects().length&&!(isMobile()&&state.inspectorOpen)&&!document.querySelector('dialog[open],.modal-overlay:not(.hidden)')?state.activeChat?.chat_id:null,
@@ -790,6 +810,7 @@
 
     if (targetMsgId) {
       params.set("around_msg_id", targetMsgId);
+      if (state.activeChat.incarnation) params.set("incarnation",state.activeChat.incarnation);
       state.viewingHistoricalSlice = true;
     } else if (mode === "older" && state.messages.length > 0) {
       const oldest = state.messages[0];
@@ -2774,7 +2795,8 @@
     const loading=$('lightbox-loading');
     img.removeAttribute('src');
     loading.classList.toggle('hidden',originals.has(viewUrl));
-    originalImage(viewUrl,'high').then(src=>{
+    // Avoid keeping reference photos in the chat preview cache after erasure.
+    (item.space ? Promise.resolve(viewUrl) : originalImage(viewUrl,'high')).then(src=>{
       if(request!==profilePhotoReqSeq)return;
       img.src=src;
       loading.classList.add('hidden');
@@ -2812,6 +2834,12 @@
   }
 
   function closeLightbox() {
+    if (state.lightboxItems[state.lightboxIndex]?.space) {
+      state.lightboxItems=[];
+      state.lightboxIndex=-1;
+      $('lightbox-title').textContent=$('lightbox-sub').textContent='';
+      $('lightbox-download').removeAttribute('href');
+    }
     profilePhotoReqSeq++;
     resetLightboxGestures();
     revokeLightboxObjectUrl();
@@ -3764,7 +3792,7 @@
 
     // Clipboard Paste (Screenshots & Files) anywhere when a chat is active
     window.addEventListener("paste", (e) => {
-      if (!state.activeChat || chatStageEl.classList.contains("hidden")) return;
+      if (state.primaryMode !== 'chats' || !state.activeChat || chatStageEl.classList.contains("hidden")) return;
       const dt = e.clipboardData;
       if (!dt) return;
       const pastedFiles = [];
@@ -4153,7 +4181,7 @@
 
     // Keyboard shortcuts
     window.addEventListener("keydown", (e) => {
-      if (state.primaryMode === "spaces" && $("status-modal").classList.contains("hidden")) {
+      if (state.primaryMode === "spaces" && $("status-modal").classList.contains("hidden") && $("lightbox-modal").classList.contains("hidden")) {
         spacesUI.key(e);
         return;
       }
@@ -4390,6 +4418,8 @@
       try {
         const payload = JSON.parse(e.data);
         if(payload.type==='spaces_changed'){spacesUI.changed();return;}
+        if(payload.type==='inbox_delta')spacesUI.sourcesChanged(payload.items.map(d=>d.row.chat_id));
+        if(['archive_renamed','chat_merged','chat_deleted'].includes(payload.type))spacesUI.changed();
         if(payload.type==='inbox_receipt'){
           recentPages.delete(payload.chat_id);
           sidebar.receipt(payload);

@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,createHash} from 'node:crypto';
+import fs from 'node:fs';
+import {setTimeout as pause} from 'node:timers/promises';
+import {groupRetention} from '../group-retention.js';
+import {driveInventory} from '../archive-storage.js';
+import {spaceSources} from '../space-sources.js';
+import {spaceRemote,spaceStorage,stagedFile} from '../space-storage.js';
 import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
@@ -18,9 +24,9 @@ async function fixture(t) {
   t.after(() => rm(dir,{recursive:true,force:true}));
   return dir;
 }
-async function start(dir) {
+async function start(dir, extras={}) {
   const child = spawn(process.execPath,['server.js'],{cwd:root,stdio:['ignore','pipe','inherit'],
-    env:{...process.env,PORT:'0',WA_SKIP_SOCKET:'1',DATA_DIR:dir,RCLONE_CONFIG:'/dev/null',
+    env:{...process.env,...extras,PORT:'0',WA_SKIP_SOCKET:'1',DATA_DIR:dir,RCLONE_CONFIG:'/dev/null',
       RCLONE_REMOTE:path.join(dir,'drive'),RCLONE_SERVE_URL:'http://127.0.0.1:1'}});
   const exited = once(child,'exit');
   let url;
@@ -41,7 +47,7 @@ async function start(dir) {
     assert.equal(r.status,status,body.action);
     if (status === 200) return (await r.json()).id;
   }
-  return {url,get,post,stop:async () => {child.kill(); assert.equal((await exited)[0],0);}};
+  return {url,get,post,crash:async()=>{child.kill('SIGKILL'); await exited;},stop:async () => {child.kill(); assert.equal((await exited)[0],0);}};
 }
 function validator(file,valid=true) {
   const result = spawnSync(process.execPath,['install/validate-db.cjs',file],{cwd:root});
@@ -59,7 +65,7 @@ test('A: additive upgrade, protected Inbox, legacy restore, restart and verified
   const db = new Database(file);
   try {
     // Recreate the pre-Spaces shape of the archive with both search indexes.
-    db.exec(`DROP TABLE checklist_items; DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
+    db.exec(`DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
       INSERT INTO chats(chat_id,display_name,is_group,folder_rel_path) VALUES('fixture@g.us','Team',1,'Groups/Team');
       INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content)
         VALUES('fixture@g.us','one','2026-12',1797000000,'legacy invoice');
@@ -308,11 +314,600 @@ test('F: a milestone 1 database upgrades twice without changing text entries',as
   const db = new Database(':memory:');
   try {
     migrateSpaces(db);
-    db.exec("DROP TABLE checklist_items; DROP INDEX spaces_hashtag; ALTER TABLE spaces DROP COLUMN hashtag; INSERT INTO space_entries(id,space_id,text,created_at) VALUES('old','inbox','Legacy',1)");
+    db.exec("DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP INDEX spaces_hashtag; ALTER TABLE spaces DROP COLUMN hashtag; INSERT INTO space_entries(id,space_id,text,created_at) VALUES('old','inbox','Legacy',1)");
     validateSpaces(db,true);
     migrateSpaces(db);
     migrateSpaces(db);
     validateSpaces(db);
     assert.deepEqual(db.prepare('SELECT id,text,kind FROM space_entries').get(),{id:'old',text:'Legacy',kind:'text'});
   } finally { db.close(); }
+});
+
+test('A: a milestone 2 backup upgrades twice with its checklist, ID and hashtag intact',()=>{
+  const db = new Database(':memory:');
+  try {
+    migrateSpaces(db);
+    db.exec(`DROP TABLE space_sources; DROP TABLE space_assets;
+      UPDATE spaces SET hashtag='#ideas' WHERE id='inbox';
+      INSERT INTO space_entries(id,space_id,kind,text,created_at) VALUES('saved','inbox','checklist','Legacy',1);
+      INSERT INTO checklist_items VALUES('one','saved',0,'Keep',1)`);
+    validateSpaces(db,true);
+    migrateSpaces(db);
+    migrateSpaces(db);
+    validateSpaces(db);
+    const row = db.prepare(`SELECT s.hashtag,e.id,i.text,i.checked FROM spaces s JOIN space_entries e ON e.space_id=s.id
+      JOIN checklist_items i ON i.entry_id=e.id`).get();
+    assert.deepEqual(row,{hashtag:'#ideas',id:'saved',text:'Keep',checked:1});
+    assert.equal(db.prepare('SELECT count(*) FROM space_assets').pluck().get(),0);
+  } finally {db.close();}
+});
+
+// All bytes are generated here. The tag at the end catches truncated transfers.
+const pdf = Buffer.concat([Buffer.from('%PDF-1.7\n'),randomBytes(128*1024),Buffer.from('\n%%EOF')]);
+const hash = (bytes,algorithm='md5',encoding='hex')=>createHash(algorithm).update(bytes).digest(encoding);
+const stamp = Math.floor(Date.parse('2026-08-15T00:00:00Z')/1000);
+async function until(fn,label) {
+  const end = Date.now()+30000;
+  while (Date.now()<end) {
+    if (await fn()) return;
+    await pause(60);
+  }
+  assert.fail('Timed out waiting for '+label);
+}
+function seed(db,dir,group=true) {
+  const chat_id = group?'fixture@g.us':'fixture@s.whatsapp.net';
+  const folder = group?'Groups/Fixture':'Chats/Fixture';
+  const rel = folder+'/Media/Documents/archived.pdf';
+  const remote = path.join(dir,'drive',rel);
+  fs.mkdirSync(path.dirname(remote),{recursive:true});
+  fs.writeFileSync(remote,pdf);
+  db.prepare('INSERT INTO chats(chat_id,is_group,display_name,folder_rel_path,drive_folder_id) VALUES(?,?,?,?,?)')
+    .run(chat_id,Number(group),'Fixture',folder,'folder');
+  const {incarnation} = db.prepare('SELECT incarnation FROM chats WHERE chat_id=?').get(chat_id);
+  const raw = {documentMessage:{fileName:'Original receipt.pdf',fileLength:pdf.length,
+    fileSha256:{type:'Buffer',data:hash(pdf,'sha256','base64')}}};
+  db.prepare(`INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content,sender_name,media_category,
+    media_status,media_rel_path,file_name,mime_type,raw_message,drive_file_id)
+    VALUES(?,'pdf','2026-08',?,'Original caption','Sender','Documents','saved',?,'archived.pdf','application/pdf',?,'source')`)
+    .run(chat_id,stamp,rel,JSON.stringify(raw));
+  db.prepare("INSERT INTO messages_fts(chat_id,msg_id,text_content) VALUES(?,'pdf','Original caption')").run(chat_id);
+  const body = {action:'save-message',space_id:'inbox',chat_id,incarnation,msg_id:'pdf',note:'Private annotation'};
+  async function erase(app,status=202) {
+    const r = await fetch(app.url+'/api/chat-lifecycle',{method:'POST',headers:{'Content-Type':'application/json',
+      'X-Archive-Action':'lifecycle'},body:JSON.stringify({action:'delete',chat_id,incarnation,confirm:'Fixture'})});
+    assert.equal(r.status,status);
+    if (status===409) assert.match((await r.json()).error,/Space copy pending/);
+  }
+  async function expire(cut=stamp+1) {
+    const source = spaceSources(db,{staged:a=>stagedFile(dir,a)});
+    const inventory = async()=>driveInventory([{Path:folder,ID:'folder',IsDir:true},
+      ...(fs.existsSync(remote)?[{Path:rel,ID:'source',Hashes:{md5:hash(fs.readFileSync(remote))}}]:[])]);
+    const worker = groupRetention({db,spaceHold:source.holds,outbox:path.join(dir,'media_outbox'),
+      transcripts:path.join(dir,'transcripts'),tmp:path.join(dir,'media_tmp'),remote:path.join(dir,'drive'),
+      inventory,notify:()=>{},flush:async()=>{},exec:async(cmd,args)=>{
+        assert.equal(cmd,'rclone');
+        assert.deepEqual(args.slice(0,3),['delete',path.join(dir,'drive'),'--files-from-raw']);
+        assert.equal(fs.readFileSync(args[3],'utf8'),rel+'\n');
+        fs.unlinkSync(remote);
+      }});
+    return worker.run(cut);
+  }
+  return {body,remote,erase,expire};
+}
+const readEntry = async (app,id)=>(await app.get('/entries/'+id)).entry;
+const fileUrl = (app,id)=>app.url+'/api/spaces/files/'+id;
+async function download(app,id) {
+  const response = await fetch(fileUrl(app,id));
+  assert.equal(response.status,200);
+  assert.match(response.headers.get('content-disposition'),/Original receipt.pdf/);
+  assert.equal(response.headers.get('content-type'),'application/pdf');
+  assert.ok(Buffer.from(await response.arrayBuffer()).equals(pdf),'all PDF bytes preserved');
+}
+async function removeEntry(app,id) {
+  const {version} = await readEntry(app,id);
+  await app.post({action:'delete-entry',entry_id:id,version,confirm:id});
+}
+
+for (const removal of ['expire','delete']) {
+  test('B/E: three intentional group saves share one PDF through source '+removal+' and last-owner cleanup',async t=>{
+    const dir = await fixture(t), app = await start(dir), db = new Database(filename(dir));
+    try {
+      const {body,remote,expire,erase} = seed(db,dir);
+      const dest = await app.post({action:'create-space',name:'Receipts'});
+      const key = token();
+      const a = await app.post({...body,independent:false},200,key);
+      assert.equal(await app.post({...body,independent:false},200,key),a);
+      const b = await app.post(body), c = await app.post({...body,space_id:dest});
+      assert.equal(new Set([a,b,c]).size,3);
+      const asset = ()=>db.prepare('SELECT * FROM space_assets').get();
+      await until(()=>asset()?.stage==='ready','verified upload');
+      assert.equal(db.prepare('SELECT count(*) FROM space_assets').pluck().get(),1);
+      const stored = path.join(dir,'drive',asset().remote_path);
+      assert.match(asset().remote_path,/^Spaces\/Attachments\/\d{4}\/\d{2}\//);
+      assert.ok(fs.readFileSync(stored).equals(pdf));
+      assert.equal(fs.existsSync(path.join(dir,'space_outbox',asset().id)),false);
+      const link = (await readEntry(app,a)).link;
+      assert.equal((await app.get('/inbox/entries')).count,2);
+      assert.equal((await app.get('/'+dest+'/entries')).count,1);
+      if (removal === 'expire') assert.equal((await expire()).messages,1);
+      else await erase(app);
+      await until(()=>!fs.existsSync(remote),'actual source removal');
+      for (const id of [a,b,c]) {
+        const e = await readEntry(app,id);
+        assert.equal(e.kind,'snapshot');
+        assert.equal(e.original,null);
+        assert.equal(e.source.conversation,'Fixture');
+        assert.equal(e.source.sender,'Sender');
+        assert.equal(e.source.timestamp,stamp);
+        assert.equal(e.source.text,'Original caption');
+        assert.equal(e.text,body.note);
+        await download(app,id);
+      }
+      await app.post({action:'move-entry',entry_id:a,destination:dest,version:1});
+      const version = (await app.get('/'+dest+'/entries')).space.version;
+      await app.post({action:'update-space',space_id:dest,version,name:'Renamed'});
+      await download(app,a);
+      const page = await (await fetch(app.url+link)).text();
+      assert.match(page,/Renamed/);
+      assert.match(page,/Original receipt.pdf/);
+      const d = await app.post({action:'copy-entry',entry_id:a,version:2,destination:'inbox'});
+      assert.notEqual((await readEntry(app,d)).link,link);
+      await app.post({action:'update-note',entry_id:d,version:1,note:'Different'});
+      assert.equal((await readEntry(app,a)).text,body.note);
+      assert.equal((await readEntry(app,d)).text,'Different');
+      const zip = await fetch(app.url+'/api/spaces/files.zip?ids='+[b,c,d].join(','));
+      const bytes = Buffer.from(await zip.arrayBuffer());
+      assert.equal(bytes.readUInt32LE(bytes.length-22),0x06054b50);
+      assert.equal(bytes.readUInt16LE(bytes.length-12),3);
+      let offset = 0;
+      for (let i=0;i<3;i++) {
+        assert.equal(bytes.readUInt32LE(offset),0x04034b50);
+        offset += 30+bytes.readUInt16LE(offset+26)+bytes.readUInt16LE(offset+28);
+        assert.ok(bytes.subarray(offset,offset+pdf.length).equals(pdf));
+        offset += pdf.length+16;
+      }
+      await removeEntry(app,a);
+      assert.equal((await fetch(app.url+link)).status,404);
+      await removeEntry(app,b);
+      await download(app,c); await download(app,d);
+      const current = (await app.get('/'+dest+'/entries')).space.version;
+      await app.post({action:'delete-space',space_id:dest,version:current,confirm:dest});
+      assert.equal((await fetch(fileUrl(app,c))).status,404);
+      await download(app,d);
+      await removeEntry(app,d);
+      await until(()=>!asset(),'last owner cleanup');
+      assert.equal(fs.existsSync(stored),false);
+      assert.equal(await app.post({...body,independent:false},200,key),a);
+      assert.equal((await fetch(app.url+link)).status,404);
+      validateSpaces(db);
+    } finally { db.close(); await app.stop(); }
+  });
+}
+
+test('D: a direct reference follows edits but cannot bind to a recreated source',async t=>{
+  const dir = await fixture(t), app = await start(dir), db = new Database(filename(dir));
+  try {
+    const {body,erase,remote} = seed(db,dir,false);
+    const reference = await app.post(body);
+    const independent = await app.post({...body,independent:true});
+    assert.equal((await readEntry(app,reference)).kind,'reference');
+    await download(app,reference);
+    const other = await app.post({action:'copy-entry',entry_id:reference,version:1,destination:'inbox'});
+    await removeEntry(app,other);
+    await download(app,reference);
+    db.exec("UPDATE messages SET text_content='Revised content'");
+    assert.equal((await readEntry(app,reference)).source.text,'Revised content');
+    assert.equal((await readEntry(app,independent)).source.text,'Original caption');
+    assert.equal((await app.get('/inbox/entries?q=revised')).entries.length,1);
+    await until(()=>db.prepare("SELECT 1 FROM space_assets WHERE stage='ready'").get(),'snapshot');
+    await erase(app);
+    assert.equal(db.prepare('SELECT count(*) FROM space_sources WHERE chat IS NOT NULL').pluck().get(),0);
+    db.transaction(()=>{
+      db.prepare("INSERT INTO chats(chat_id,display_name,folder_rel_path) VALUES(?,'Another','Chats/Another')").run(body.chat_id);
+      db.prepare("INSERT INTO messages(chat_id,msg_id,text_content,timestamp,year_month) VALUES(?,'pdf','Replacement',?,'2026-08')").run(body.chat_id,stamp+500);
+    }).immediate();
+    await app.post(body,404);
+    const stale = new URLSearchParams({chat_id:body.chat_id,incarnation:body.incarnation,around_msg_id:body.msg_id});
+    assert.equal((await fetch(app.url+'/api/messages?'+stale)).status,409);
+    const e = await readEntry(app,reference);
+    assert.equal(e.source,null); assert.equal(e.original,null); assert.equal(e.text,body.note);
+    const html = await (await fetch(app.url+e.link)).text();
+    assert.match(html,/Original unavailable/);assert.doesNotMatch(html,/Revised content|Replacement/);
+    assert.equal((await fetch(fileUrl(app,reference))).status,404);
+    assert.equal((await app.get('/inbox/entries?q=revised')).entries.length,0);
+    assert.equal((await app.get('/inbox/entries?q=receipt')).entries.length,1);
+    assert.equal((await app.get('/inbox/entries?q=annotation')).entries.length,2);
+    await until(async()=>{
+      const job=db.prepare('SELECT attempts,next_try FROM inbox_deletions').get();
+      if (job?.attempts && job.next_try>Date.now()) {
+        await fetch(app.url+'/api/inbox-cleanup',{method:'POST',headers:{'X-Archive-Action':'retry'}});
+      }
+      return !fs.existsSync(remote) && !job;
+    },'direct cleanup');
+    await download(app,independent);
+  } finally { db.close(); await app.stop(); }
+});
+
+test('C: capture hold, restart, interrupted upload, verified retry and identity-safe cleanup',async t=>{
+  const dir = await fixture(t);
+  let app = await start(dir);
+  const db = new Database(filename(dir));
+  try {
+    const {body,remote,expire,erase} = seed(db,dir);
+    const asset = ()=>db.prepare('SELECT * FROM space_assets').get();
+    const key = token();
+    db.exec("UPDATE messages SET media_status='pending'");
+    await app.post(body,409,key);
+    assert.equal(asset(),undefined);
+    db.exec("UPDATE messages SET media_status='saved'");
+    const bad = Buffer.from(pdf);
+    bad[60] ^= 1;
+    fs.writeFileSync(remote,bad);
+    const id = await app.post(body,200,key);
+    const retry = {action:'retry-copy',entry_id:id,version:1};
+    await until(()=>asset()?.attempts>0,'failed source verification');
+    assert.equal(asset().stage,'capture');
+    const waiting = (await readEntry(app,id)).source.file;
+    assert.equal(waiting.stage,'capture'); assert.equal(waiting.retrying,true); assert.equal(waiting.url,null);
+    assert.equal((await fetch(fileUrl(app,id))).status,404);
+    await erase(app,409);
+    const deferred = await expire();
+    assert.equal(deferred.held,1); assert.equal(deferred.messages,0);
+    assert.ok(fs.existsSync(remote));
+    const backup = path.join(dir,'capture.sqlite');
+    await db.backup(backup);
+    validator(backup);
+    await app.crash(); app = null;
+    fs.writeFileSync(remote,pdf);
+
+    // Hold the upload in a synthetic rclone process until its parent is killed.
+    // No external configuration or provider is needed.
+    const bin = path.join(dir,'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin,'rclone'),`#!/bin/sh
+if [ "$1" = copyto ]; then
+  touch "$DATA_DIR/transferring"
+  while kill -0 "$PPID" 2>/dev/null && [ -e "$DATA_DIR/transferring" ]; do sleep .05; done
+fi
+exit 1
+`,{mode:0o700});
+    app = await start(dir,{PATH:bin+':'+process.env.PATH});
+    assert.equal(await app.post(body,200,key),id);
+    if (asset().stage==='capture') await app.post(retry);
+    await until(()=>fs.existsSync(path.join(dir,'transferring')),'interrupted remote copy');
+    const local = path.join(dir,'space_outbox',asset().id);
+    assert.ok(fs.readFileSync(local).equals(pdf));
+    assert.equal(asset().stage,'upload');
+    assert.equal(asset().remote_id,null);
+    assert.equal((await app.get('/inbox/entries')).entries.length,1);
+    await download(app,id);
+    const range = await fetch(fileUrl(app,id),{headers:{Range:'bytes=3-29'}});
+    assert.equal(range.status,206);
+    assert.equal(range.headers.get('content-range'),'bytes 3-29/'+pdf.length);
+    assert.ok(Buffer.from(await range.arrayBuffer()).equals(pdf.subarray(3,30)));
+    assert.equal((await expire()).messages,1);
+    assert.ok(!fs.existsSync(remote));
+    await app.crash(); app=null;
+    fs.unlinkSync(path.join(dir,'transferring'));
+    app = await start(dir,{PATH:bin+':'+process.env.PATH});
+    await until(()=>fs.existsSync(path.join(dir,'transferring')),'automatic resumption after crash');
+    fs.unlinkSync(path.join(dir,'transferring'));
+    await until(()=>asset()?.attempts>0,'durable upload retry');
+    await download(app,id);
+    assert.ok(fs.readFileSync(local).equals(pdf));
+    await app.stop(); app=null;
+    // A database-only restore cannot promise an upload if its staging file
+    // is missing. A same-size replacement must fail verification too.
+    const pending = path.join(dir,'pending.sqlite');
+    await db.backup(pending);
+    validator(pending);
+    const restored = await fixture(t);
+    await mkdir(path.dirname(filename(restored)),{recursive:true});
+    await copyFile(pending,filename(restored));
+    const partial = await start(restored);
+    try {
+      const missing = (await readEntry(partial,id)).source.file;
+      assert.equal(missing.stage,'unavailable');assert.equal(missing.url,null);
+      assert.equal((await fetch(fileUrl(partial,id))).status,404);
+      const replacement = path.join(restored,'space_outbox',asset().id);
+      fs.writeFileSync(replacement,bad);
+      await partial.post(retry);
+      const db2 = new Database(filename(restored));
+      try {
+        await until(()=>db2.prepare('SELECT attempts FROM space_assets').pluck().get()>asset().attempts,'corrupt restored bytes held');
+        assert.equal((await readEntry(partial,id)).source.file.url,null);
+        assert.ok(fs.readFileSync(replacement).equals(bad));
+      } finally {db2.close();}
+    } finally {await partial.stop();}
+    app = await start(dir);
+    assert.equal(await app.post(body,200,key),id);
+    if (asset().stage==='upload') await app.post(retry);
+    await until(()=>asset()?.stage==='ready','completed retry');
+    await download(app,id);
+    assert.equal(fs.existsSync(local),false);
+    const stored = path.join(dir,'drive',asset().remote_path);
+    fs.renameSync(stored,stored+'.held');
+    assert.equal((await fetch(fileUrl(app,id))).status,503);
+    await removeEntry(app,id);
+    await until(()=>asset()?.attempts>0,'missing remote identity held');
+    assert.equal(asset().stage,'cleanup');
+    assert.equal(asset().removing,0);
+    fs.writeFileSync(stored,pdf); // same bytes and name, different physical identity
+    const retryCleanup = async()=>{
+      db.exec('UPDATE space_assets SET next_try=0');
+      await app.post({action:'create-entry',space_id:'inbox',text:'Wake worker'});
+    };
+    await retryCleanup();
+    await until(()=>asset()?.attempts>1,'conflicting remote identity held');
+    assert.ok(fs.readFileSync(stored).equals(pdf));
+    assert.ok(fs.readFileSync(stored+'.held').equals(pdf));
+    fs.renameSync(stored,stored+'.other');
+    fs.renameSync(stored+'.held',stored);
+    await retryCleanup();
+    await until(()=>!asset(),'verified last-owner cleanup');
+    assert.equal(fs.existsSync(stored),false);
+    assert.ok(fs.readFileSync(stored+'.other').equals(pdf));
+    validateSpaces(db);
+  } finally {
+    fs.rmSync(path.join(dir,'transferring'),{force:true});
+    db.close(); await app?.stop();
+  }
+});
+
+test('C: Drive listings must resolve one exact parent chain and the recorded file ID and digest',async()=>{
+  const id = '12345678-1234-1234-1234-123456789abc';
+  const asset = {id,remote_path:'Spaces/Attachments/2026/12/'+id,parent_id:'month',remote_id:'saved',md5:hash(pdf),size:pdf.length};
+  const listings = {root:[{Path:'Spaces',IsDir:true,ID:'spaces'}],spaces:[{Path:'Attachments',IsDir:true,ID:'assets'}],
+    assets:[{Path:'2026',IsDir:true,ID:'year'}],year:[{Path:'12',IsDir:true,ID:'month'}],
+    month:[{Path:id,ID:'saved',IsDir:false,Size:pdf.length,Hashes:{md5:asset.md5}}]};
+  const remote = spaceRemote('fixture:Root',async(cmd,args)=>{
+    assert.equal(cmd,'rclone'); assert.equal(args[0],'lsjson');
+    const parent = args[1]==='fixture:Root'?'root':args[args.indexOf('--drive-root-folder-id')+1];
+    return {stdout:JSON.stringify(listings[parent])};
+  });
+  const valid = await remote.verify(asset);
+  assert.equal(valid.target,'fixture:'+id);
+  assert.deepEqual(valid.flags,['--drive-root-folder-id','month','--drive-skip-shortcuts']);
+  const original = listings.month[0];
+  for (const files of [[],[original,original],[{...original,OrigID:'shortcut'}],[{...original,ID:'changed'}],
+    [{...original,ID:null}],[{...original,Size:1}],[{...original,Hashes:{md5:'bad'}}],[{...original,Hashes:{}}]]) {
+    listings.month = files;
+    await assert.rejects(remote.verify(asset),/verification/);
+  }
+  listings.month = [original];
+  listings.root.push({Path:'SPACES',ID:'other',IsDir:true});
+  await assert.rejects(remote.verify(asset),/verification/);
+  listings.root.pop();
+  listings.year = [];
+  await assert.rejects(remote.verify(asset,true),/verification/);
+});
+
+test('C/E: standalone upload, replay, MIME, byte ranges, owner validation and backup restoration',async t=>{
+  const dir = await fixture(t);
+  const app = await start(dir);
+  const db = new Database(filename(dir));
+  try {
+    const meta = {space_id:'inbox',name:'Synthetic रिपोर्ट.pdf',mime:'application/pdf',caption:'File annotation'};
+    const key = token();
+    function upload(changes={},data=pdf,headers={}) {
+      return fetch(app.url+'/api/spaces/upload',{method:'POST',body:data,headers:{
+        'X-Archive-Operation':key,'X-Archive-Action':'spaces','Content-Type':'application/octet-stream',
+        'X-Space-File':encodeURIComponent(JSON.stringify({...meta,...changes})),...headers}});
+    }
+    assert.equal((await upload({},pdf,{'X-Archive-Action':'send'})).status,403);
+    assert.equal((await upload({},pdf,{Origin:'https://external.invalid'})).status,403);
+    assert.equal((await upload({name:'../escape'})).status,400);
+    assert.equal((await upload({name:'..'})).status,400);
+    assert.equal((await upload({path:'Chats/other'})).status,400);
+    assert.equal((await upload({name:'unsafe\rname'})).status,400);
+    assert.equal((await upload({mime:'unsafe'})).status,400);
+    assert.equal((await upload({space_id:'missing'})).status,404);
+    assert.equal((await upload({},Buffer.alloc(0))).status,400);
+    await app.post({action:'upload-file',space_id:'inbox',path:'/etc/hosts'},400);
+    assert.equal((await upload({reply_to:'missing'})).status,404);
+    await until(()=>!db.prepare('SELECT 1 FROM space_assets').get(),'rolled back upload cleanup');
+    assert.deepEqual(fs.readdirSync(path.join(dir,'space_outbox')),[]);
+    assert.equal((await app.get('/inbox/entries')).entries.length,0);
+    const first = await upload();
+    assert.equal(first.status,200);
+    const {id,stage} = await first.json();
+    assert.equal(stage,'upload');
+    assert.equal((await (await upload()).json()).id,id);
+    assert.equal((await upload({},Buffer.from('changed'))).status,409);
+    assert.equal((await app.get('/inbox/entries')).entries.length,1);
+    const e = await readEntry(app,id);
+    assert.equal(e.kind,'attachment');
+    assert.equal(e.source.file.name,meta.name);
+    assert.equal(e.text,meta.caption);
+    assert.equal((await app.get('/inbox/entries?category=documents&q='+encodeURIComponent('रिपोर्ट'))).entries[0].id,id);
+    assert.equal((await app.get('/inbox/entries?category=media')).entries.length,0);
+    await app.post({action:'update-entry',entry_id:id,version:1,text:'Changed caption'});
+    const asset = ()=>db.prepare('SELECT * FROM space_assets').get();
+    await until(()=>asset()?.stage==='ready','independent file upload');
+    const head = await fetch(fileUrl(app,id),{method:'HEAD'});
+    assert.equal(head.status,200);
+    assert.equal(head.headers.get('content-length'),String(pdf.length));
+    const part = await fetch(fileUrl(app,id)+'?inline=1',{headers:{Range:'bytes=-14'}});
+    assert.equal(part.status,206);
+    assert.match(part.headers.get('content-disposition'),/^inline/);
+    assert.ok(Buffer.from(await part.arrayBuffer()).equals(pdf.subarray(-14)));
+    assert.equal((await fetch(fileUrl(app,id),{headers:{Range:'bytes=300000-'}})).status,416);
+    assert.equal((await fetch(app.url+'/api/spaces/files.zip?ids=inbox')).status,404);
+    const backup = path.join(dir,'backup.sqlite');
+    await db.backup(backup);
+    validator(backup);
+    const restored = await fixture(t);
+    await mkdir(path.dirname(filename(restored)),{recursive:true});
+    await copyFile(backup,filename(restored));
+    // Preserve the same fixture remote to verify its original recorded file identity.
+    fs.renameSync(path.join(dir,'drive'),path.join(restored,'drive'));
+    const restarted = await start(restored);
+    try {
+      assert.equal((await readEntry(restarted,id)).text,'Changed caption');
+      assert.equal((await restarted.get('/inbox/entries?q=caption')).entries[0].id,id);
+      assert.equal((await fetch(restarted.url+e.link)).status,200);
+      const result = await fetch(fileUrl(restarted,id));
+      assert.equal(result.status,200);assert.ok(Buffer.from(await result.arrayBuffer()).equals(pdf));
+    } finally {await restarted.stop();}
+    const damaged = new Database(backup);
+    damaged.exec("UPDATE space_assets SET stage='cleanup'");
+    damaged.close();
+    validator(backup,false);
+  } finally { db.close(); await app.stop(); }
+});
+
+test('D: You (Notes) defaults to references, source removal preserves only the personal note',async t=>{
+  const dir = await fixture(t),app = await start(dir),db = new Database(filename(dir));
+  try {
+    const {body,remote} = seed(db,dir,false);
+    db.exec("UPDATE chats SET display_name='You (Notes)'; UPDATE messages SET from_me=1");
+    const ref = await app.post(body);
+    const copy = await app.post({...body,independent:true});
+    const saved = await readEntry(app,ref);
+    assert.equal(saved.kind,'reference'); assert.equal(saved.source.sender,'You');
+    assert.equal(saved.source.conversation,'You (Notes)');
+    await until(()=>db.prepare("SELECT 1 FROM space_assets WHERE stage='ready'").get(),'self-chat upload');
+    assert.equal((await app.get('/inbox/entries?category=documents')).entries.length,2);
+    db.exec('UPDATE messages SET revoked_at=1');
+    assert.equal((await readEntry(app,ref)).source,null);
+    assert.equal((await app.get('/inbox/entries?category=documents')).entries.length,1);
+    await app.post({...body,independent:true},404);
+    await app.post({action:'update-note',entry_id:ref,version:1,note:'Retained'});
+    assert.equal((await readEntry(app,ref)).text,'Retained');
+    assert.equal((await readEntry(app,copy)).original,null);
+    await download(app,copy);
+    await removeEntry(app,ref); await removeEntry(app,copy);
+    await until(()=>!db.prepare('SELECT 1 FROM space_assets').get(),'last independent file removed');
+    assert.ok(fs.readFileSync(remote).equals(pdf));
+  } finally {db.close(); await app.stop();}
+});
+
+test('C: Drive accepts an upload or removal just before a lost acknowledgement and restart',async t=>{
+  const dir = await fixture(t);
+  const journal = path.join(dir,'jobs.sqlite');
+  const remote = 'fixture:Root';
+  const tree = new Map([[remote,[]]]);
+  let transfers = 0, removals = 0, file, db, worker;
+  const exec = async(cmd,args)=>{
+    assert.equal(cmd,'rclone');
+    const parent = args.includes('--drive-root-folder-id') ? args[args.indexOf('--drive-root-folder-id')+1] : remote;
+    const children = tree.get(parent);
+    const base = parent===remote ? remote+'/' : 'fixture:';
+    switch (args[0]) {
+      case 'lsjson':
+        assert.equal(args[1],parent===remote ? remote : 'fixture:');
+        return {stdout:JSON.stringify(children)};
+      case 'mkdir': {
+        const name = args[1].slice(base.length);
+        const id = 'folder-'+tree.size;
+        children.push({IsDir:true,Path:name,ID:id});
+        tree.set(id,[]);
+        return {};
+      }
+      case 'copyto':
+        assert.ok(args.includes('--immutable') && args.includes('--checksum') && args.includes('--drive-skip-shortcuts'));
+        assert.ok(fs.readFileSync(args[1]).equals(pdf));
+        assert.equal(args[2],base+path.basename(args[1]));
+        assert.equal(children.length,0);
+        transfers++;
+        file = {IsDir:false,Path:path.basename(args[1]),ID:'saved',Size:pdf.length,Hashes:{md5:hash(pdf)}};
+        children.push(file);
+        throw Error('Upload response lost');
+      case 'deletefile':
+        assert.equal(args[1],base+file.Path);
+        assert.ok(args.includes('--drive-skip-shortcuts'));
+        assert.equal(children.length,1);
+        assert.equal(file.ID,'saved');
+        removals++;
+        children.pop();
+        throw Error('Removal response lost');
+      default: throw Error('Unexpected storage action');
+    }
+  };
+  function restart() {
+    db?.close();
+    const connection = db = new Database(journal);
+    db.pragma('journal_mode=WAL');
+    db.exec('CREATE TABLE IF NOT EXISTS messages(drive_file_id TEXT)');
+    migrateSpaces(db);
+    db.exec('UPDATE space_assets SET next_try=0');
+    worker = spaceStorage({db,dir,remote,exec,serial:async fn=>fn(),stopping:()=>!connection.open,notify:()=>{}});
+    worker.start({});
+  }
+  const asset = ()=>db.prepare('SELECT * FROM space_assets').get();
+  const wake = ()=>{db.exec('UPDATE space_assets SET next_try=0'); worker.kick();};
+  try {
+    restart();
+    const input = path.join(dir,'selected');
+    fs.writeFileSync(input,pdf);
+    const id = worker.reserve({path:input,sha256:hash(pdf,'sha256','base64'),md5:hash(pdf),size:pdf.length});
+    db.transaction(()=>{
+      worker.adopt(id);
+      db.exec("INSERT INTO space_entries(id,space_id,kind,text,created_at) VALUES('owner','inbox','attachment','',1)");
+      db.prepare('INSERT INTO space_sources(entry_id,snapshot,asset) VALUES(?,?,?)')
+        .run('owner',JSON.stringify({file:{name:'Receipt.pdf',category:'Documents',mime:'application/pdf'}}),id);
+    })();
+    await until(()=>asset()?.attempts===1,'lost acknowledgement persisted');
+    const staged = path.join(dir,'space_outbox',id);
+    assert.ok(fs.readFileSync(staged).equals(pdf));
+    assert.equal(asset().stage,'upload');
+    assert.equal(asset().remote_id,null);
+    assert.equal(transfers,1);
+    file.Hashes.md5='wrong';
+    restart();
+    await until(()=>asset()?.attempts===2,'bad remote digest rejected');
+    assert.ok(fs.readFileSync(staged).equals(pdf));
+    file.Hashes.md5=hash(pdf);
+    wake();
+    await until(()=>asset()?.stage==='ready','verified existing upload');
+    assert.equal(transfers,1);
+    assert.equal(asset().remote_id,'saved');
+    assert.equal(fs.existsSync(staged),false);
+    validateSpaces(db);
+    db.exec("DELETE FROM space_entries WHERE id='owner'");
+    file.ID='different';
+    wake();
+    await until(()=>asset()?.attempts===1,'remote replacement retained');
+    assert.equal(removals,0);
+    file.ID='saved';
+    wake();
+    await until(()=>asset()?.attempts===2,'lost removal acknowledgement persisted');
+    assert.equal(asset().removing,1);
+    restart();
+    await until(()=>!asset(),'confirmed missing after issued removal');
+    assert.equal(removals,1);
+    validateSpaces(db);
+  } finally {db?.close();}
+});
+
+test('C: missing staged bytes renew the source hold and recover from the verified original',async t=>{
+  const dir = await fixture(t);
+  const bin = path.join(dir,'bin');
+  fs.mkdirSync(bin);
+  fs.symlinkSync('/bin/false',path.join(bin,'rclone'));
+  let app = await start(dir,{PATH:bin+':'+process.env.PATH});
+  const db = new Database(filename(dir));
+  try {
+    const {body,expire,erase,remote} = seed(db,dir);
+    const asset = ()=>db.prepare('SELECT * FROM space_assets').get();
+    const id = await app.post(body);
+    await until(()=>asset()?.stage==='upload' && asset().attempts>0,'verified local copy with failed upload');
+    await app.crash(); app=null;
+    const saved = asset();
+    fs.unlinkSync(path.join(dir,'space_outbox',saved.id));
+    db.prepare('UPDATE space_assets SET next_try=?').run(Date.now()+60000);
+    db.prepare("INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content) VALUES(?,'older','2026-08',?,'Expired')").run(body.chat_id,stamp-1);
+    app = await start(dir);
+    assert.equal((await readEntry(app,id)).source.file.stage,'unavailable');
+    assert.equal((await expire(stamp)).messages,1,'an older unrelated message still expires');
+    assert.equal((await expire()).held,1);
+    await erase(app,409);
+    assert.ok(fs.readFileSync(remote).equals(pdf));
+    await app.post({action:'retry-copy',entry_id:id,version:1});
+    await until(()=>asset()?.stage==='ready','recovered verified bytes');
+    assert.equal(asset().id,saved.id);
+    assert.equal((await expire()).messages,1);
+    assert.ok(!fs.existsSync(remote));
+    await download(app,id);
+  } finally {db.close(); await app?.stop();}
 });

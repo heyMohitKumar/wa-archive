@@ -1,5 +1,7 @@
-// Private archive data only. No socket, WhatsApp identity or storage dependencies.
+// Private archive operations are separate from the WhatsApp writer.
 import {createHash, randomUUID} from 'node:crypto';
+import {migrateSources,validateSources,sourceSearch,sourceCategory} from './space-sources.js';
+import {installSpaceFiles} from './space-files.js';
 
 export function migrateSpaces(db) {
   db.transaction(() => {
@@ -53,6 +55,7 @@ export function migrateSpaces(db) {
         result_id TEXT NOT NULL
       ) WITHOUT ROWID;
     `);
+    migrateSources(db);
     if (!db.pragma('table_info(spaces)').some(c=>c.name === 'hashtag'))
       db.exec('ALTER TABLE spaces ADD COLUMN hashtag TEXT COLLATE NOCASE');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS spaces_hashtag ON spaces(hashtag) WHERE hashtag IS NOT NULL');
@@ -64,7 +67,8 @@ export function migrateSpaces(db) {
 export function validateSpaces(db, allowLegacy = false) {
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('spaces','space_entries','space_operations')").all();
   const lists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checklist_items'").get();
-  if (!tables.length && !lists && allowLegacy) return;
+  if (!tables.length && !lists && allowLegacy &&
+      !db.prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('space_sources','space_assets')").get()) return;
   if (tables.length !== 3) throw Error('Incomplete private archive schema');
   const inbox = db.prepare("SELECT id,name,archived,icon,pinned,created_at,activity,version FROM spaces WHERE lower(trim(name))='inbox' LIMIT 2").all();
   if (inbox.length !== 1 || inbox[0].id !== 'inbox' || inbox[0].name !== 'Inbox' || inbox[0].archived)
@@ -72,6 +76,7 @@ export function validateSpaces(db, allowLegacy = false) {
   db.prepare('SELECT id,space_id,kind,text,created_at,edited_at,pinned,version,reply_to FROM space_entries LIMIT 0').get();
   db.prepare('SELECT token,fingerprint,result_id FROM space_operations LIMIT 0').get();
   if (db.prepare('PRAGMA foreign_key_check(space_entries)').get()) throw Error('Orphaned private entry');
+  validateSources(db,allowLegacy);
   if (!lists) {
     if (allowLegacy && !db.prepare("SELECT 1 FROM space_entries WHERE kind='checklist' LIMIT 1").get()) return;
     throw Error('Missing checklist items');
@@ -124,12 +129,14 @@ function linked(row) {
   return {...row, link: `/api/spaces/entries/${row.id}/open#entry`};
 }
 
-export function installSpaces(app, db, notify) {
+export function installSpaces(app, db, notify, sources, files, open, tmp) {
+  const saved = row => ['snapshot','reference','attachment'].includes(row.kind);
   const readItems = db.prepare('SELECT id,text,checked FROM checklist_items WHERE entry_id=? ORDER BY position');
   const insertItem = db.prepare('INSERT INTO checklist_items(id,entry_id,position,text,checked) VALUES(?,?,?,?,?)');
   function detail(row) {
     const result = linked(row);
     if (row.kind === 'checklist') result.items = readItems.all(row.id);
+    if (saved(row)) sources.detail(result);
     return result;
   }
 
@@ -164,25 +171,26 @@ export function installSpaces(app, db, notify) {
     return row;
   };
   const touch = id => db.prepare('UPDATE spaces SET activity=?,version=version+1 WHERE id=?').run(Date.now(),id);
+  const operation = db.prepare('SELECT * FROM space_operations WHERE token=?');
 
   // A retry returns the original ID without reapplying even a move or delete.
-  const write = db.transaction((token, body) => {
+  const write = db.transaction((token, body, reserved) => {
     // Sort object keys at every level, retaining item order and milestone 1 fingerprints.
     const canonical = JSON.stringify(body, (_,value) =>
       value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(k => [k,value[k]])) : value);
     const fingerprint = createHash('sha256').update(canonical).digest('hex');
-    const prior = db.prepare('SELECT * FROM space_operations WHERE token=?').get(token);
+    const prior = operation.get(token);
     if (prior) {
       check(prior.fingerprint === fingerprint, 409, 'Operation token already used');
       return {id:prior.result_id,replay:true};
     }
-    const id = mutate(body);
+    const id = mutate(body,reserved);
     db.prepare('INSERT INTO space_operations(token,fingerprint,result_id) VALUES(?,?,?)').run(token,fingerprint,id);
     return {id};
   });
 
-  function mutate(b) {
+  function mutate(b,reserved) {
     const now = Date.now();
     switch (b.action) {
       case 'create-space': {
@@ -215,6 +223,27 @@ export function installSpaces(app, db, notify) {
         db.prepare('DELETE FROM spaces WHERE id=?').run(s.id);
         return s.id;
       }
+      case 'save-message':
+      case 'upload-file': {
+        const s = space(b.space_id), id = randomUUID();
+        if (b.action === 'save-message') {
+          fields(b,['action','space_id','chat_id','incarnation','msg_id','independent','note']);
+          for (const key of ['chat_id','incarnation','msg_id']) string(b[key],180);
+          if ('independent' in b) flag(b.independent);
+          db.prepare('INSERT INTO space_entries(id,space_id,text,created_at) VALUES(?,?,?,?)')
+            .run(id,s.id,string(b.note ?? '',16000,true),now);
+          sources.save(id,b,check);
+        } else {
+          check(reserved);
+          db.prepare("INSERT INTO space_entries(id,space_id,kind,text,created_at,reply_to) VALUES(?,?,'attachment',?,?,?)")
+            .run(id,s.id,string(b.caption,1024,true),now,b.reply_to || null);
+          if (b.reply_to) check(entry(b.reply_to).space_id === s.id);
+          files.adopt(reserved);
+          sources.upload(id,{file:b.file},reserved);
+        }
+        touch(s.id);
+        return id;
+      }
       case 'create-checklist':
       case 'create-entry': {
         const list = b.action === 'create-checklist';
@@ -231,10 +260,20 @@ export function installSpaces(app, db, notify) {
       }
     }
     const e = entry(b.entry_id);
-    check(['text','checklist'].includes(e.kind),409,'Unsupported entry type');
+    check(saved(e) || ['text','checklist'].includes(e.kind),409,'Unsupported entry type');
     current(e,b);
     const keys = ['action','entry_id','version'];
     switch (b.action) {
+      case 'retry-copy':
+        fields(b,[...keys]);
+        sources.retry(e.id,check);
+        return e.id;
+      case 'update-note':
+        fields(b,[...keys,'note']);
+        check(e.kind === 'reference' || e.kind === 'snapshot');
+        db.prepare('UPDATE space_entries SET text=?,edited_at=?,version=version+1 WHERE id=?')
+          .run(string(b.note,16000,true),now,e.id);
+        break;
       case 'update-checklist':
         fields(b,[...keys,'text','items']);
         check(e.kind === 'checklist');
@@ -250,11 +289,11 @@ export function installSpaces(app, db, notify) {
         db.prepare('UPDATE space_entries SET version=version+1 WHERE id=?').run(e.id);
         break;
       case 'update-entry':
-        check(e.kind === 'text' || !('text' in b));
+        check(e.kind === 'text' || e.kind === 'attachment' || !('text' in b));
         fields(b,[...keys,'text','pinned']);
         check('text' in b || 'pinned' in b);
         db.prepare('UPDATE space_entries SET text=?,edited_at=?,pinned=?,version=version+1 WHERE id=?')
-          .run('text' in b ? string(b.text,16000) : e.text,'text' in b ? now : e.edited_at,
+          .run('text' in b ? (e.kind === 'attachment' ? string(b.text,1024,true) : string(b.text,16000)) : e.text,'text' in b ? now : e.edited_at,
             'pinned' in b ? flag(b.pinned) : e.pinned,e.id);
         break;
       case 'move-entry':
@@ -265,6 +304,7 @@ export function installSpaces(app, db, notify) {
           const id = randomUUID();
           db.prepare('INSERT INTO space_entries(id,space_id,kind,text,created_at,reply_to) VALUES(?,?,?,?,?,?)')
             .run(id,to.id,e.kind,e.text,now,to.id === e.space_id ? e.reply_to : null);
+          if (saved(e)) sources.copy(e.id,id);
           if (e.kind === 'checklist') readItems.all(e.id).forEach((item,index) =>
             insertItem.run(randomUUID(),id,index,item.text,item.checked));
           touch(to.id);
@@ -288,11 +328,13 @@ export function installSpaces(app, db, notify) {
 
   // Keyset pages keep equal timestamps stable. A reply can resolve only in its own space.
   function page(spaceId, anchor, newer, limit, {category='all',q='',day=''} = {}) {
-    check(['all','checklists','pinned'].includes(category));
+    check(['all','checklists','pinned','media','documents'].includes(category));
     const params = [spaceId];
     let filter = '';
     if (category === 'checklists') filter += " AND e.kind='checklist'";
     if (category === 'pinned') filter += ' AND e.pinned=1';
+    if (category === 'media') filter += ` AND ${sourceCategory} IN ('Photos','Videos','Stickers','Audio','Voice Notes')`;
+    if (category === 'documents') filter += ` AND ${sourceCategory}='Documents'`;
     if (day !== '') {
       check(typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day));
       const from = Date.parse(day+'T00:00:00+05:30');
@@ -303,8 +345,8 @@ export function installSpaces(app, db, notify) {
     if (q !== '') {
       const term = string(q,160).trim();
       filter += ` AND (instr(lower(e.text),lower(?)) OR (e.kind='checklist' AND EXISTS
-        (SELECT 1 FROM checklist_items i WHERE i.entry_id=e.id AND instr(lower(i.text),lower(?)))))`;
-      params.push(term,term);
+        (SELECT 1 FROM checklist_items i WHERE i.entry_id=e.id AND instr(lower(i.text),lower(?)))) OR ${sourceSearch})`;
+      params.push(term,term,term);
     }
     const op = newer ? '>' : '<';
     const order = newer ? 'ASC' : 'DESC';
@@ -331,13 +373,34 @@ export function installSpaces(app, db, notify) {
       }
     };
   }
+  function submit(token,body,upload) {
+    let reserved;
+    if (body.action === 'upload-file') {
+      check(upload);
+      if (!operation.get(token)) {
+        space(body.space_id);
+        reserved = files.reserve(upload);
+      }
+    }
+    const {id,replay} = write.immediate(token,body,reserved);
+    if (!replay) {
+      notify({type:'spaces_changed'});
+      files.kick();
+    }
+    const result = {id};
+    if (['save-message','retry-copy','upload-file'].includes(body.action)) {
+      const row = {id};
+      sources.detail(row);
+      if (row.source?.file) result.stage = row.source.file.stage;
+    }
+    return result;
+  }
+  installSpaceFiles(app,{open,submit,tmp});
   app.post('/api/spaces',handle((req,res) => {
     const token = req.get('X-Archive-Operation');
     check(req.get('X-Archive-Action') === 'spaces',403);
     check(token && /^[a-f0-9]{32}$/.test(token) && req.is('application/json') && typeof req.body?.action === 'string');
-    const {id,replay} = write.immediate(token,req.body);
-    if (!replay) notify({type:'spaces_changed'});
-    res.json({id});
+    res.json(submit(token,req.body));
   }));
   app.get('/api/spaces',handle((req,res) => {
     const {archived='0',before} = req.query;
@@ -345,7 +408,8 @@ export function installSpaces(app, db, notify) {
     const anchor = before === undefined ? null : space(before);
     if (anchor) check(anchor.archived === Number(archived));
     const rows = db.prepare(`SELECT s.*,
-      (SELECT substr(CASE WHEN kind='checklist' THEN coalesce(nullif(text,''),'Checklist') ELSE text END,1,100)
+      (SELECT substr(CASE WHEN kind='checklist' THEN coalesce(nullif(text,''),'Checklist')
+        WHEN kind IN ('snapshot','reference','attachment') THEN coalesce(nullif(text,''),'Saved entry') ELSE text END,1,100)
         FROM space_entries WHERE space_id=s.id ORDER BY created_at DESC,id DESC LIMIT 1) AS preview
       FROM spaces s WHERE archived=?
       ${anchor ? 'AND (pinned,activity,id)<(?,?,?)' : ''}
@@ -379,6 +443,17 @@ const time = new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:
 function renderLink(data) {
   const escape = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
   function content(e) {
+    if ('source' in e) {
+      const src = e.source, file = src?.file;
+      const parts = [];
+      if (!src) parts.push('Original unavailable');
+      if (src?.conversation) parts.push(escape(src.conversation+' · '+src.sender)+' · '+time.format(src.timestamp*1000)+' IST');
+      if (src?.text) parts.push(escape(src.text));
+      if (file) parts.push(file.url ? `<a href="/api/spaces/files/${encodeURIComponent(e.id)}">${escape(file.name)}</a>`
+        : file.stage === 'capture' ? 'Copy pending' : 'Attachment unavailable');
+      if (e.text) parts.push((e.kind === 'attachment' ? '' : 'Personal note — ')+escape(e.text));
+      return parts.join('\n');
+    }
     if (!e.items) return escape(e.text);
     const lines = e.items.filter(i=>!i.checked).map(i=>'☐ '+escape(i.text));
     const done = e.items.filter(i=>i.checked).map(i=>'☑ '+escape(i.text));

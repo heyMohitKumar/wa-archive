@@ -71,6 +71,12 @@ export function eraseRecords(db,job){initFences(db);const has=t=>!!db.prepare("S
   const scopes=job.aliases.map(hash);
   // Never apply an old deletion to a recreated chat with the same address.
   const ids=job.aliases.filter(id=>{const c=db.prepare('SELECT * FROM chats WHERE chat_id=?').get(id);return !c||!hasGen||job.instances.includes(c.incarnation)||(!c.incarnation);});
+  // Clear source pointers in the same transaction as chat detachment. Saved
+  // annotations, independently owned snapshots and file shares stay intact.
+  if(has('space_sources')){
+    const retire=db.prepare('UPDATE space_sources SET chat=NULL,instance=NULL,message=NULL WHERE chat=?');
+    for(const id of ids)retire.run(id);
+  }
   for(const s of scopes)fence.run(s,job.cut,job.token);
   for(const id of ids){let after='';for(;;){const rows=db.prepare('SELECT msg_id FROM messages WHERE chat_id=? AND msg_id>? ORDER BY msg_id LIMIT 512').all(id,after);if(!rows.length)break;for(const r of rows){const h=hash(r.msg_id);for(const s of scopes)key.run(s,h);}after=rows.at(-1).msg_id;}}
   if(job.stage==='records')detach(db,job,ids);

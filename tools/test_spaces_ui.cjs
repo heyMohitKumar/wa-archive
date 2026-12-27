@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const {createInterface} = require('node:readline');
-const {mkdtempSync,readFileSync,rmSync} = require('node:fs');
+const {mkdtempSync,mkdirSync,readFileSync} = require('node:fs');
+const {rm} = require('node:fs/promises');
 const {tmpdir,networkInterfaces} = require('node:os');
 const path = require('node:path');
 const {setTimeout:delay} = require('node:timers/promises');
@@ -225,9 +226,112 @@ async function run() {
   sessionId=desktop;await wait(labels+"==='Brown rice'");
   sessionId=phone;
   console.log('PASS actual server restart resyncs missed change on both clients');
+  // Arrange an explicit drop and screenshot paste. Lose the response to the
+  // second upload after the server commits it, then retry from the composer.
+  await evaluate(`(()=>{
+    const paste=new DataTransfer(),drop=new DataTransfer();
+    const png=atob(document.createElement('canvas').toDataURL().split(',')[1]);
+    paste.items.add(new File([Uint8Array.from(png,c=>c.charCodeAt(0))],'Screen.png',{type:'image/png'}));
+    drop.items.add(new File(['%PDF-1.7\\nfixture\\n%%EOF'],'Receipt.pdf',{type:'application/pdf'}));
+    document.getElementById('space-thread').dispatchEvent(new DragEvent('drop',{dataTransfer:drop,bubbles:true,cancelable:true}));
+    document.getElementById('space-input').dispatchEvent(new ClipboardEvent('paste',{clipboardData:paste,bubbles:true,cancelable:true}));
+    const raw=window.fetch;
+    let sent=0;
+    window.fetch=async(path,opts)=>{
+      const res=await raw(path,opts);
+      if (path==='/api/spaces/upload' && ++sent===2) {
+        window.fetch=raw;
+        throw Error('Simulated dropped response');
+      }
+      return res;
+    };
+  })()`);
+  const staged="document.querySelectorAll('.space-staged').length";
+  await wait(staged+'===2');
+  await value('#space-input','Shared caption');
+  await click('#space-save');
+  await wait("document.querySelector('#toast-container').innerText.includes('Save unconfirmed')");
+  assert.equal(await evaluate(staged),1);
+  await click('#space-save');
+  await wait(staged+'===0');
+  const downloads = "document.querySelectorAll('a.space-filename').length";
+  await wait(downloads+'===2');
+  await wait("!document.querySelector('.space-file small')");
+  await click('#space-info');
+  const choose=async title=>evaluate("[...document.querySelectorAll('#space-dialog button')].find(b=>b.textContent==="+JSON.stringify(title)+").click()");
+  await choose('Documents');
+  await wait(downloads+"===1 && document.querySelector('a.space-filename').textContent.includes('Receipt.pdf')");
+  await click('#space-info');
+  await choose('Media');
+  await visible('.space-photo');
+  await click('.space-photo');
+  await wait("document.getElementById('lightbox-img').naturalWidth>0");
+  await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape'});
+  await wait("document.getElementById('lightbox-modal').classList.contains('hidden')");
+  await click('[data-category=all]');
+  await wait(downloads+'===2');
+  sessionId=desktop;
+  await wait(downloads+'===2');
+  assert.equal(await evaluate("document.querySelectorAll('.msg-bubble:has(.space-file) .space-text').length"),2);
+  console.log('PASS mobile file drop, screenshot paste, interrupted retry, filters, photo viewer and desktop synchronization');
+
+  // Exercise the storage API directly. The picker belongs to milestone 4.
+  const fixture = new Database(path.join(env.DATA_DIR,'db','archive.sqlite'),{fileMustExist:true});
+  try {
+    const chat_id='fixture@s.whatsapp.net',msg_id='source-message';
+    mkdirSync(path.join(env.RCLONE_REMOTE,'Chats','Fixture'),{recursive:true});
+    fixture.prepare("INSERT INTO chats(chat_id,is_group,display_name,folder_rel_path) VALUES(?,0,'Fixture','Chats/Fixture')").run(chat_id);
+    fixture.prepare("INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content) VALUES(?,?,'2026-12',1797000000,'Source text')").run(chat_id,msg_id);
+    const {incarnation}=fixture.prepare('SELECT incarnation FROM chats WHERE chat_id=?').get(chat_id);
+    async function save(independent) {
+      const result=await fetch(url+'/api/spaces',{method:'POST',headers:{'Content-Type':'application/json',
+        'X-Archive-Action':'spaces','X-Archive-Operation':require('node:crypto').randomBytes(16).toString('hex')},
+        body:JSON.stringify({action:'save-message',space_id:'inbox',chat_id,incarnation,msg_id,independent,note:'Annotation'})});
+      assert.equal(result.status,200);
+      return (await result.json()).id;
+    }
+    const ref='[data-entry="'+await save(false)+'"]',copy='[data-entry="'+await save(true)+'"]';
+    await visible(ref+' .space-view');
+    await visible(copy+' .space-view');
+    await click(ref+' .space-view');
+    await visible('#msg-source-message');
+    assert.equal(await evaluate("document.getElementById('active-chat-name').textContent"),'Fixture');
+    await click('#tab-mode-spaces');
+    await visible(ref+' .space-view');
+    console.log('PASS View original opens the saved message in its current conversation');
+    await click(ref+' .space-more');
+    await choose('Edit note');
+    await value('#space-dialog textarea','My changed annotation');
+    await click(commit);
+    await wait(element(ref)+".innerText.includes('My changed annotation')");
+    sessionId=phone;
+    await wait(element(ref)+"?.innerText.includes('My changed annotation')");
+    for (const width of [320,375]) {
+      await size(width);
+      assert.equal(await evaluate("['space-history','space-composer'].every(id=>{const n=document.getElementById(id);return n.scrollWidth<=n.clientWidth+1})"),true);
+    }
+    const removed=await fetch(url+'/api/chat-lifecycle',{method:'POST',headers:{'Content-Type':'application/json',
+      'X-Archive-Action':'lifecycle'},body:JSON.stringify({chat_id,incarnation,action:'delete',confirm:'Fixture'})});
+    assert.equal(removed.status,202);
+    for (sessionId of [phone,desktop]) {
+      await wait(element(ref)+".innerText.includes('Original unavailable')");
+      assert.ok(await evaluate(element(ref)+".innerText.includes('My changed annotation')"));
+      assert.ok(!await evaluate(element(ref)+".innerText.includes('Source text')"));
+      assert.ok(await evaluate(element(copy)+".innerText.includes('Source text')"));
+      assert.equal(await evaluate(element(ref+' .space-view, '+copy+' .space-view')+'===null'),true);
+    }
+    const pending=fixture.prepare('SELECT count(*) FROM inbox_deletions').pluck();
+    for (let i=0;i<200 && pending.get();i++) await delay(100);
+    assert.equal(pending.get(),0);
+    console.log('PASS annotation editing and live source removal on desktop and narrow mobile with independent text retained');
+  } finally { fixture.close(); }
   assert.deepEqual(errors,[]);
   assert.deepEqual(actions.filter(p=>/^\/api\/(live\/(typing|read)|send-|message-action|forward)/.test(p)),[]);
   console.log('PASS no browser exceptions or WhatsApp actions');
+  sessionId=undefined;
+  const exited=once(chrome,'exit');
+  await call('Browser.close');
+  await exited;
 }
 let deadline;
 const timeout = new Promise((_,reject)=>{
@@ -237,5 +341,5 @@ Promise.race([run(),timeout]).catch(err=>{console.error(err);process.exitCode=1;
   clearTimeout(deadline);
   await stop(chrome);
   await stop(app);
-  rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  await rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:150});
 });

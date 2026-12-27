@@ -155,10 +155,17 @@ await processIncomingMessage(sock,incoming('lid1',lid,'Old',{conversation:'LID t
 await processIncomingMessage(sock,incoming('lid2',lid,'Old'));
 await idle();
 db.prepare('UPDATE messages SET message_pinned=1 WHERE chat_id=?').run(lid);
+const lidReference=crypto.randomUUID();
+db.prepare("INSERT INTO space_entries(id,space_id,text,created_at) VALUES(?,'inbox','Alias note',?)").run(lidReference,Date.now());
+spaceSource.save(lidReference,{chat_id:lid,incarnation:stmtGetChat.get(lid).incarnation,msg_id:'lid1'},ok=>assert(ok));
 await mergeLidChatIntoPnChat(sock,lid,other);
 assert.ok(row('lid1',other));assert.equal(stmtGetChat.get(lid),undefined);check(row('lid2',other));
 assert.equal(db.prepare('SELECT count(*) FROM messages WHERE chat_id=? AND message_pinned=1').pluck().get(other),2);
-console.log('PASS LID merge');
+const mergedReference={id:lidReference};
+spaceSource.detail(mergedReference);
+assert.equal(mergedReference.source.text,'LID text');
+assert.deepEqual(mergedReference.original,{chat_id:other,incarnation:stmtGetChat.get(other).incarnation,msg_id:'lid1'});
+console.log('PASS LID merge including private reference resolution');
 await idle();clearTimeout(quickTranscriptTimer);
 const mk=fs.mkdirSync;
 fs.mkdirSync=()=>{throw Object.assign(Error(),{code:'ENOSPC'});};
@@ -197,11 +204,24 @@ await privatePost({action:'update-checklist',entry_id:privateList,version:2,item
   privateItems.slice().reverse().map(({id,text})=>({id,text}))});
 const privateContext=await (await fetch(url+'/api/spaces/entries/'+privateEntry)).json();
 assert.equal((await fetch(url+privateContext.entry.link)).status,200);
+const directRef=await privatePost({action:'save-message',space_id:'inbox',chat_id:jid,
+  incarnation:stmtGetChat.get(jid).incarnation,msg_id:'A123456'});
+const retained=await privatePost({action:'save-message',space_id:'inbox',chat_id:group,
+  incarnation:stmtGetChat.get(group).incarnation,msg_id:'groupmsg',independent:false});
+await privatePost({action:'update-note',entry_id:retained,version:1,note:'Private annotation'});
+const uploadDeadline=Date.now()+20000;
+while(Date.now()<uploadDeadline&&!db.prepare("SELECT 1 FROM space_assets WHERE stage='ready'").get())
+  await new Promise(r=>setTimeout(r,100));
+for(const id of [directRef,retained]){
+  const read=await fetch(url+'/api/spaces/files/'+id);
+  assert.equal(read.status,200);
+  assert.ok(Buffer.from(await read.arrayBuffer()).equals(png));
+}
 await new Promise(setImmediate);
 assert.deepEqual(privateCalls,[]);
 assert.equal(sends,priorSends);
 activeSocket=priorSocket;
-console.log('PASS private entry operations and deep link produce zero WhatsApp calls');
+console.log('PASS private entry, reference, group snapshot, file, checklist and link operations produce zero WhatsApp calls');
 const stable=url+'/api/media?'+new URLSearchParams({chat:jid,mid:'A123456'});
 const moving=rename('Fixture Test');
 await new Promise(r=>setImmediate(r));
@@ -417,6 +437,7 @@ assert.equal(await duringDeletion,true);
 const restored=new Database(path.join(RCLONE_REMOTE,'_System_Backup','archive.sqlite'),{readonly:true,fileMustExist:true});
 try{
   validateSpaces(restored);
+  assert.equal(restored.prepare('SELECT a.stage FROM space_assets a JOIN space_sources s ON s.asset=a.id WHERE s.entry_id=?').pluck().get(retained),'ready');
   assert.deepEqual(restored.prepare('SELECT text,checked FROM checklist_items WHERE entry_id=? ORDER BY position').all(privateList),
     [{text:'Two',checked:0},{text:'One',checked:1}]);
   assert.deepEqual(restored.prepare('SELECT space_id,text,pinned FROM space_entries WHERE id=?').get(privateEntry),
@@ -435,6 +456,8 @@ assert.equal(erasure.pending(),0);
 assert(!erasure.reserved(folder));
 assert(!fs.existsSync(path.join(RCLONE_REMOTE,folder)));
 assert(!fs.existsSync(path.join(MEDIA_OUTBOX_DIR,folder)));
+const afterExpiry=await fetch(url+'/api/spaces/files/'+retained);
+assert.equal(afterExpiry.status,200);assert.ok(Buffer.from(await afterExpiry.arrayBuffer()).equals(png));
 assert(row('new-id',group));
 assert.equal(inbox.one(group).msg_count,1);
 assert.equal(inbox.stats().totalMessages,db.prepare('SELECT count(*) FROM messages').pluck().get());

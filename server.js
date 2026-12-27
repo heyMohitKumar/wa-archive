@@ -19,6 +19,8 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import NodeCache from '@cacheable/node-cache';
 import {disconnectInfo,retryDelay} from './socket-retry.js';
+import {spaceSources} from './space-sources.js';
+import {spaceStorage,spaceReader} from './space-storage.js';
 import {migrateSpaces, installSpaces, validateSpaces} from './spaces.js';
 import { installSearchIndex, substringFilter, chatMatches } from './archive-search.js';
 import { videoPairLookup, withVideoAssociation } from './video-pairs.js';
@@ -1148,7 +1150,9 @@ async function mergeLidChatIntoPnChatInternal(sock, rawLidJid, rawPnJid,localDon
     : (pnChat?.last_message_preview || lidChat.last_message_preview || "");
 
   db.transaction(()=>{
+    if (pnChat) spaceSource.merge(lidChat,pnChat);
     txMergeChatDbRecords({lidJid,pnJid,computed,mergedTs,mergedPreview,oldFolders});
+    if (!pnChat) spaceSource.merge(lidChat,stmtGetChat.get(pnJid));
     if(pnChat?.folder_rel_path!==computed.folderRelPath)db.prepare('UPDATE chats SET drive_folder_id=NULL WHERE chat_id=?').run(pnJid);
     for(const c of [lidChat,pnChat].filter(Boolean)){
       if(c.folder_rel_path!==computed.folderRelPath)storage.folder(pnJid,c.folder_rel_path,computed.folderRelPath,c.display_name,computed.displayName,c.drive_folder_id);
@@ -2066,8 +2070,9 @@ async function copyOutbox(clean){
       await transferList(MEDIA_OUTBOX_DIR,[...batch.keys()],true);
       await syncMissingDriveIds({targetedOnly:true});
       if(clean)for(const [p,before] of batch){
-        const local=path.join(MEDIA_OUTBOX_DIR,p),now=fs.lstatSync(local);
-        if(now.ino===before.ino&&now.ctimeMs===before.ctimeMs&&Date.now()-now.mtimeMs>1800000&&stored.get(p))
+        const local=path.join(MEDIA_OUTBOX_DIR,p),now=fs.lstatSync(local),row=stored.get(p);
+        if(now.ino===before.ino&&now.ctimeMs===before.ctimeMs&&Date.now()-now.mtimeMs>1800000&&row&&
+          !spaceSource.holds(stmtGetChat.get(row.chat_id),null,p))
           fs.unlinkSync(local);
       }
     }
@@ -2422,8 +2427,18 @@ const live = createLiveChat({db,
 });
 
 const inbox=createInbox(db,emitSSE,()=>sseClients.size>0);
+const spaceFiles=spaceStorage({db,dir:DATA_DIR,tmp:MEDIA_TMP_DIR,outbox:MEDIA_OUTBOX_DIR,remote:RCLONE_REMOTE,
+  exec:execFileAsync,alternatives:storage.alternatives,serial:runReconcileTask,stopping:()=>stopping,notify:emitSSE});
+const spaceSource=spaceSources(db,spaceFiles,raw=>{
+  const {content}=unwrapArchiveContent(JSON.parse(raw || '{}',BufferJSON.reviver));
+  const obj=content?.[getContentType(content)] || {};
+  const hash=obj.fileSha256;
+  return {size:Number(obj.fileLength)||null,sha256:hash ? (typeof hash==='string'?hash:Buffer.from(hash).toString('base64')) : null};
+});
+const openSpaceFile=spaceReader(spaceFiles,spaceSource);
+spaceFiles.start(spaceSource);
 let outboundRequests=0;const activeExports=new Map();
-const erasure=createErasure({db,dir:DATA_DIR,roots:[TRANSCRIPTS_DIR,MEDIA_OUTBOX_DIR],remote:RCLONE_REMOTE,exec:execFileAsync,serial:runReconcileTask,
+const erasure=createErasure({db,spaceHold:spaceSource.holds,dir:DATA_DIR,roots:[TRANSCRIPTS_DIR,MEDIA_OUTBOX_DIR],remote:RCLONE_REMOTE,exec:execFileAsync,serial:runReconcileTask,
   inventory:async()=>{
     const entries=await refreshInventory();
     return {view:driveView,parents:entries.filter(x=>/^(Chats|Groups)\/?$/.test(x.Path))};
@@ -2452,7 +2467,7 @@ function emitSSE(eventData) {
   }
 }
 
-const groupExpiry=groupRetention({db,transcripts:TRANSCRIPTS_DIR,outbox:MEDIA_OUTBOX_DIR,tmp:MEDIA_TMP_DIR,
+const groupExpiry=groupRetention({db,spaceHold:spaceSource.holds,transcripts:TRANSCRIPTS_DIR,outbox:MEDIA_OUTBOX_DIR,tmp:MEDIA_TMP_DIR,
   remote:RCLONE_REMOTE,exec:execFileAsync,inventory:async()=>{await refreshInventory();return driveView;},
   notify:id=>{forgetPhotoBytes(id);inbox.touch(id,null,true,true);chatIndexDirty=true;},
   flush:async()=>{await copyTranscripts(activeSocket);await generateAndUploadChatIndex(false,true);}
@@ -3114,7 +3129,7 @@ app.use((req,res,next)=>{
   if(origin&&origin!==`http://${req.get('host')}`&&origin!==`https://${req.get('host')}`)return res.sendStatus(403);
   if(req.method==='POST'&&!req.is('application/json')&&!req.get('X-Archive-Action')&&
      !(req.path==='/api/send-media'&&req.get('X-File-Mime'))&&!origin)return res.sendStatus(403);
-  if(req.get('X-Archive-Action')==='spaces' && req.path!=='/api/spaces')return res.sendStatus(403);
+  if(req.get('X-Archive-Action')==='spaces' && !['/api/spaces','/api/spaces/upload'].includes(req.path))return res.sendStatus(403);
   const key=req.get('X-Archive-Operation');
   if(key&&!/^[a-f0-9]{32}$/.test(key))return res.sendStatus(400);
   operations.run({key},next);
@@ -3128,7 +3143,7 @@ app.use(express.static(path.join(__dirname, "public")));
 live.install(app);
 photos.install(app);changes.install(app);
 inbox.install(app);
-installSpaces(app,db,emitSSE);
+installSpaces(app,db,emitSSE,spaceSource,spaceFiles,openSpaceFile,MEDIA_TMP_DIR);
 app.use(['/api/send-media','/api/send-text','/api/chats/start-number','/api/message-action'],(req,res,next)=>{outboundRequests++;res.once('close',()=>outboundRequests--);next();});
 
 app.get("/api/status", (req, res) => {
@@ -3147,6 +3162,7 @@ app.get("/api/status", (req, res) => {
       downloadsStopped:db.prepare("SELECT count(*) n FROM messages WHERE media_status IN ('pending','failed') AND download_attempts>=8").get().n,
       uncertainSends:db.prepare("SELECT count(*) n FROM send_operations WHERE phase<>'archived'").get().n,
       cleanupPending:erasure.pending(),
+      spaceStorage:db.prepare("SELECT stage,count(*) AS pending,sum(attempts>0) AS retrying FROM space_assets WHERE stage!='ready' GROUP BY stage").all(),
       groupRetention:{...health('groupRetention'),monthsKept:2,pendingFiles:groupExpiry.pending()},
       presence: live.diagnostics(),
       botArchive:{...botEvents,recovery:recovery.status()},
@@ -3655,6 +3671,8 @@ app.get("/api/messages", (req, res) => {
       category
     } = req.query;
     if (!chat_id) return res.json([]);
+    if (req.query.incarnation !== undefined && stmtGetChat.get(chat_id)?.incarnation !== req.query.incarnation)
+      return res.status(409).json({error:'Conversation changed'});
     const maxRows = Math.max(1,Math.min(Math.floor(Number(limit)) || 250, 2000));
 
     // Only compress timeline JSON; keep streams, byte ranges and SSE untouched.
@@ -4124,7 +4142,6 @@ function openSingleStream(relPath) {
 }
 
 app.get("/api/bulk-media-zip", async (req, res) => {
-  let currentSource = null;
   try {
     const { chat_id = "" } = req.query;
     const { where, params } = buildBulkMediaFilter(req.query);
@@ -4149,6 +4166,27 @@ app.get("/api/bulk-media-zip", async (req, res) => {
       : ([req.query.from_date, req.query.to_date].filter(Boolean).join("_to_") || "Archive");
     const zipFileName = `WhatsApp Media - ${labelName} (${periodLabel}).zip`;
 
+    return streamArchiveZip(res,rows,chat_id,zipFileName);
+  } catch { res.status(502).send('ZIP unavailable'); }
+});
+
+app.get('/api/spaces/files.zip',(req,res)=>{
+  const ids=typeof req.query.ids==='string'?req.query.ids.split(','):[];
+  if(!ids.length||ids.length>100||ids.some(id=>!id||id.length>64))return res.sendStatus(400);
+  const rows=[];
+  for(const id of ids){
+    const f=spaceSource.file(id);
+    if(!f)return res.sendStatus(404);
+    const entry=db.prepare('SELECT created_at FROM space_entries WHERE id=?').get(id);
+    rows.push({spaceEntry:id,msg_id:id,chat_id:f.row?.chat_id,media_category:f.info.category,
+      timestamp:Math.floor(entry.created_at/1000)});
+  }
+  return streamArchiveZip(res,rows,'','Space attachments.zip');
+});
+
+async function streamArchiveZip(res,rows,chat_id,zipFileName){
+  let currentSource = null;
+  try {
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", contentDisposition("attachment", zipFileName));
     res.setHeader("Cache-Control", "no-store");
@@ -4178,13 +4216,13 @@ app.get("/api/bulk-media-zip", async (req, res) => {
 
     for (const row of rows) {
       if (clientAborted) break;
-      const current=stmtGetExistingMsg.get(row.chat_id,row.msg_id);
-      const opened = await openMediaReadStream(current?.media_rel_path);
+      const opened = row.spaceEntry ? await openSpaceFile(row.spaceEntry)
+        : await openMediaReadStream(stmtGetExistingMsg.get(row.chat_id,row.msg_id)?.media_rel_path);
       if (!opened) throw Error('Attachment unavailable; ZIP stopped.');
       if(clientAborted){opened.destroy();break;}
       currentSource = opened;
 
-      const resolvedName = resolveDownloadFileName({
+      const resolvedName = row.spaceEntry ? opened.info.name : resolveDownloadFileName({
         row,
         relPath: row.media_rel_path,
         extFromMime: row.mime_type ? mime.extension(row.mime_type) : null,
@@ -4248,7 +4286,7 @@ app.get("/api/bulk-media-zip", async (req, res) => {
       }
       currentSource = null;
       if (clientAborted) break;
-      if(!fileSize)throw Error('Empty attachment');
+      if(!fileSize || row.spaceEntry && fileSize!==opened.size)throw Error('Empty attachment');
 
       const finalCrc = crc >>> 0;
       const dataDesc = Buffer.alloc(16);
@@ -4315,7 +4353,7 @@ app.get("/api/bulk-media-zip", async (req, res) => {
       res.destroy();
     }
   }
-});
+}
 
 app.get("/api/transcript", (req, res) => {
   try {

@@ -1,7 +1,7 @@
 import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';
 import {initFences,eraseRecords,safeFolder,hash,installRecordCleanup,recordBatch} from './erase-store.js';
 import {fileDigest,validMedia} from './archive-storage.js';
-export function createErasure({db,dir,roots,remote,exec,serial,busy,send,forget,index,segment,onRelease,
+export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,serial,busy,send,forget,index,segment,onRelease,
   inventory,assertOwner=()=>{},stopping=()=>false}){
  initFences(db);db.exec('CREATE TABLE IF NOT EXISTS inbox_deletions(token TEXT PRIMARY KEY,job TEXT NOT NULL, attempts INTEGER DEFAULT 0,next_try INTEGER DEFAULT 0,problem TEXT)');
  installRecordCleanup(db);
@@ -69,6 +69,7 @@ export function createErasure({db,dir,roots,remote,exec,serial,busy,send,forget,
    for(const a of aliases){
      const row=chat.get(a);
      if(!row)continue;
+     if(spaceHold(row))throw Error('Space copy pending. Retry or remove the pending entry before deleting this chat.');
      const p=row.folder_rel_path,driveId=row.drive_folder_id||null;
      if(!safeFolder(p)||!p.startsWith(c.is_group?'Groups/':'Chats/')||row.is_group!==c.is_group||
         reserved.has(fold(p))||job.folders.some(f=>fold(f.path)===fold(p)||driveId&&driveId===f.driveId))conflicts();
@@ -130,6 +131,7 @@ export function createErasure({db,dir,roots,remote,exec,serial,busy,send,forget,
  // Prune only matching erased message keys, never the rest of this newly identified chat.
  function pruneMerge(old,dest,targetFolder){const e=any&&scope.get(hash(dest));if(!e)return false;
    const aliases=[old,dest],digests=new Set(),paths=new Map();for(const id of aliases){const chat=db.prepare('SELECT * FROM chats WHERE chat_id=?').get(id);if(!chat)continue;
+     if(spaceHold(chat))throw Error('Space copy pending');
      for(const r of db.prepare('SELECT msg_id,media_rel_path,drive_file_id,year_month FROM messages WHERE chat_id=?').all(id)){if(!replay(id,r.msg_id))continue;digests.add(hash(r.msg_id));
        const add=(rel,fileId)=>{if(!safeFolder(chat.folder_rel_path)||!safeFolder(targetFolder)||!rel.startsWith(chat.folder_rel_path+'/')||rel.split('/').some(s=>!s||s==='.'||s==='..'||s.includes('\\')))throw Error('Ambiguous alias file path');for(const root of [chat.folder_rel_path,targetFolder]){const p=root+rel.slice(chat.folder_rel_path.length);paths.set(p,{p,fileId});}};
        if(r.media_rel_path)add(r.media_rel_path,r.drive_file_id);add(`${chat.folder_rel_path}/Transcripts/WhatsApp Chat - ${segment(chat.display_name,50)}-${r.year_month}.md`,null);

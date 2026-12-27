@@ -36,7 +36,7 @@ function owned(view,c){
 
 // Called inside the same serial lane as moves, transcript uploads and manual
 // erasure. The transaction commits file identities and message removal together.
-export function groupRetention({db,transcripts,outbox,tmp,remote,exec,inventory,notify,flush}){
+export function groupRetention({db,spaceHold=()=>false,transcripts,outbox,tmp,remote,exec,inventory,notify,flush}){
   db.exec('CREATE INDEX IF NOT EXISTS group_file_refs ON messages(drive_file_id) WHERE drive_file_id IS NOT NULL');
   const jobs=workSet(db,'group-expiry'),dirty=workSet(db,'dirty'),upload=workSet(db,'upload');
   const owner=db.prepare('SELECT * FROM chats WHERE chat_id=?');
@@ -52,7 +52,7 @@ export function groupRetention({db,transcripts,outbox,tmp,remote,exec,inventory,
   const remains=db.prepare('SELECT 1 FROM messages WHERE chat_id=? AND year_month=? LIMIT 1');
   const referenced=db.prepare('SELECT 1 FROM messages WHERE media_rel_path=? OR drive_file_id=? LIMIT 1');
   function plan(v,c,cut){
-    if(!safe(v,c))throw Error('Unverified group');
+    if(!safe(v,c)||spaceHold(c,cut))throw Error('Unverified group or pending private copy');
     const files=[];
     function add(p,id,ym){
       if(v.unsafe(p)||/[\x00-\x1f\\]/.test(p)||p.split('/').some(s=>!s||s==='.'||s==='..'))
