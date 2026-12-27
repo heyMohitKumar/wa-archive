@@ -1,0 +1,581 @@
+// Private views share the archive event stream but never enter the chat composer.
+window.archiveSpaces = function({isMobile, toast, copy}) {
+  const $ = id => document.getElementById(id);
+  const app = $('app'), dialog = $('space-dialog'), list = $('space-list');
+  const timeline = $('space-history'), input = $('space-input'), thread = $('space-thread');
+  const query = $('space-query'), day = $('space-day');
+  const date = new Intl.DateTimeFormat('en-IN',{dateStyle:'medium',timeZone:'Asia/Kolkata'});
+  const time = new Intl.DateTimeFormat('en-IN',{timeStyle:'short',timeZone:'Asia/Kolkata'});
+  let active = false, selected = '', archived = false, space, count, reply;
+  let category = 'all', cursor = {}, listPages = [], expanded = new Set();
+  const positions = new Map();
+  let lastView, restoreTop, rendered, focusItem;
+  let request = 0, selection = 0, refreshTimer, controller, busy = false;
+  const el = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  function button(text, action, cls='btn-ghost', label) {
+    const node = el('button',cls,text);
+    node.type = 'button';
+    node.onclick = action;
+    if (label) {
+      node.title = label;
+      node.setAttribute('aria-label',label);
+    }
+    return node;
+  }
+  function field(label,value,limit,tag='input') {
+    const node = el(tag);
+    node.setAttribute('aria-label',label);
+    node.placeholder = label;
+    node.value = value;
+    node.maxLength = limit;
+    node.autocomplete = 'off';
+    return node;
+  }
+  function identity(s,subtitle) {
+    const icon = el('span','space-avatar',s.icon || (s.id === 'inbox' ? '↓' : Array.from(s.name)[0]));
+    icon.setAttribute('aria-hidden','true');
+    const label = el('span','space-label');
+    label.append(el('strong','',s.name),el('small','',subtitle));
+    return [icon,label];
+  }
+  function pressed(node,yes) {
+    node.classList.toggle('active',yes);
+    node.setAttribute('aria-pressed',String(yes));
+  }
+  function error(message) {
+    if (dialog.open) $('space-error').textContent = message;
+    else toast(message);
+  }
+  async function api(path, options) {
+    const response = await fetch('/api/spaces'+path,options);
+    const data = await response.json().catch(()=>({}));
+    if (!response.ok) throw Object.assign(new Error(data.error || 'Space request failed'),{status:response.status});
+    return data;
+  }
+  // Retrying a dropped response uses the same operation token. An intentional
+  // second save always starts with a new token.
+  async function save(body, success, failure) {
+    if (busy) { failure?.(); error('Please wait for the previous save.'); return; }
+    const view = selection, form = dialog.open && dialog.firstElementChild;
+    busy = true;
+    $('space-save').disabled = true;
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
+    const post = () => api('',{method:'POST',headers:{'Content-Type':'application/json',
+      'X-Archive-Action':'spaces','X-Archive-Operation':key},body:JSON.stringify(body)});
+    try {
+      const result = await post().catch(err=>{
+        if (err.status) throw err;
+        return post();
+      });
+      if (active && selection === view && (!form || form === dialog.firstElementChild)) success?.(result.id);
+    } catch (err) {
+      failure?.();
+      if (active && selection === view) error(err.status ? err.message : 'Save unconfirmed. Reconnect and check the space.');
+    } finally {
+      busy = false;
+      $('space-save').disabled = false;
+      refresh();
+    }
+  }
+  function changed() {
+    if (!active) return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(()=>{ if (!busy) refresh(); },80);
+  }
+  function remember(push=false) {
+    const state = {waSpace:{id:selected,archived}};
+    if (push && isMobile()) history.pushState(state,'');
+    else history.replaceState(state,'');
+  }
+  function resetFilters() {
+    query.value = day.value = '';
+    category = 'all';
+    cursor = {};
+    $('space-search').hidden = true;
+    $('space-find').setAttribute('aria-expanded','false');
+  }
+  // Remember a bounded set of history positions, never the text in the composer.
+  function stashPosition() {
+    if (!selected || !space || category !== 'all' || query.value || day.value) return;
+    positions.delete(selected);
+    positions.set(selected,{cursor,top:timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight < 36
+      ? null : timeline.scrollTop});
+    if (positions.size > 8) positions.delete(positions.keys().next().value);
+  }
+  function select(id, push=false) {
+    if (push && selected === id) return;
+    stashPosition();
+    selection++;
+    selected = id;
+    space = reply = null;
+    expanded.clear();
+    resetFilters();
+    const position = positions.get(id);
+    if (position) cursor = position.cursor;
+    restoreTop = position?.top;
+    rendered = focusItem = null;
+    dialog.close();
+    input.value = '';
+    input.style.height = '';
+    $('space-reply').hidden = true;
+    $('space-name').replaceChildren();
+    timeline.replaceChildren();
+    thread.hidden = !id;
+    $('space-empty').hidden = !!id;
+    app.dataset.mobilePane = id ? 'chat' : 'sidebar';
+    remember(push);
+    refresh(true);
+  }
+  function back() {
+    if (dialog.open) {
+      dialog.close();
+      if (selected && isMobile()) remember(true);
+      return;
+    }
+    if (selected) select('');
+  }
+  function enter() {
+    active = true;
+    const prior = history.state?.waSpace || (!isMobile() && lastView);
+    archived = !!prior?.archived;
+    listPages = [];
+    select(prior?.id || '');
+  }
+  function leave() {
+    lastView = {id:selected,archived};
+    stashPosition();
+    active = false;
+    selection++;
+    controller?.abort();
+    clearTimeout(refreshTimer);
+    dialog.close();
+    if (history.state?.waSpace) history.replaceState(null,'');
+    timeline.replaceChildren();
+    list.replaceChildren();
+    input.value = '';
+    selected = '';
+  }
+  function showList(showArchived) {
+    archived = showArchived;
+    listPages = [];
+    select('');
+  }
+  function renderList(rows) {
+    pressed($('space-all'),!archived);
+    pressed($('space-archived'),archived);
+    const children = rows.map(s=>{
+      const node = button('',()=>select(s.id,true),'space-row');
+      node.append(...identity(s,s.preview || 'No entries yet'));
+      if (s.pinned) node.append(el('small','space-pin','Pinned'));
+      if (s.id === selected) node.setAttribute('aria-current','true');
+      return node;
+    });
+    if (!rows.length) children.push(el('p','space-hint',archived ? 'No archived spaces' : 'No spaces on this page'));
+    if (listPages.length) children.unshift(button('Previous spaces',()=>{listPages.pop(); refresh();}));
+    if (rows.length === 100) children.push(button('More spaces',()=>{listPages.push(rows.at(-1).id); refresh();}));
+    list.replaceChildren(...children);
+  }
+
+  // Abort superseded reads and never apply an old response to a different conversation.
+  async function refresh(reset=false) {
+    if (!active) return;
+    clearTimeout(refreshTimer);
+    const version = ++request;
+    controller?.abort();
+    controller = new AbortController();
+    const options = {signal:controller.signal};
+    const params = new URLSearchParams({archived:archived?'1':'0'});
+    if (listPages.length) params.set('before',listPages.at(-1));
+    const filters = new URLSearchParams({category,q:query.value.trim(),day:day.value,...cursor});
+    try {
+      const [index,page] = await Promise.all([
+        api('?'+params,options),
+        selected && api('/'+encodeURIComponent(selected)+'/entries?'+filters,options)
+      ]);
+      if (!active || version !== request) return;
+      renderList(index.spaces);
+      if (!page) return;
+      const changedSpace = space?.version !== page.space.version;
+      space = page.space;
+      count = page.count;
+      if (!!space.archived !== archived) {
+        archived = !!space.archived;
+        listPages = [];
+        remember();
+        return refresh(reset);
+      }
+      $('space-name').replaceChildren(...identity(space,archived ? 'Private space · Archived' : 'Private space'));
+      if (changedSpace && dialog.open && dialog.dataset.mode === 'info') info();
+      // Changes elsewhere shouldn't clear selections, focus or expanded rows here.
+      const key = JSON.stringify([filters.toString(),count,page.entries.map(e=>[e.id,e.version,e.reply_target])]);
+      if (reset || key !== rendered) renderHistory(page.entries,reset);
+      rendered = key;
+    } catch (err) {
+      if (!active || version !== request || err.name === 'AbortError') return;
+      if ([400,404].includes(err.status) && (listPages.length || cursor.before || cursor.after)) {
+        listPages = []; cursor = {}; restoreTop = null; return refresh(true);
+      }
+      if (err.status === 404 && selected) { select(''); toast('Space unavailable'); }
+      else error('Could not refresh spaces. Reconnect and try again.');
+    }
+  }
+  function filter(next=category) {
+    category = next;
+    cursor = {};
+    refresh(true);
+  }
+  function renderHistory(entries,reset) {
+    const bottom = timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight < 36;
+    const y = timeline.scrollTop;
+    const nodes = [];
+    for (const chip of $('space-categories').children) pressed(chip,chip.dataset.category === category);
+    if (entries.length && (cursor.after || entries.length === 100)) {
+      nodes.push(button('Older entries',()=>{cursor = {before:entries[0].id}; refresh(true);}));
+    }
+    let lastDay;
+    for (const e of entries) {
+      const stamp = date.format(e.created_at);
+      if (stamp !== lastDay) nodes.push(el('div','space-date',stamp));
+      lastDay = stamp;
+      nodes.push(bubble(e));
+    }
+    if (!entries.length) nodes.push(el('p','space-hint',category !== 'all' || query.value || day.value || count ?
+      'No matching entries' : 'Write a note or start a checklist below.'));
+    if (cursor.before || cursor.after) {
+      if (entries.length && (cursor.before || entries.length === 100))
+        nodes.push(button('Newer entries',()=>{cursor = {after:entries.at(-1).id}; refresh(true);}));
+      nodes.push(button('Latest entries',()=>filter()));
+    }
+    timeline.replaceChildren(...nodes);
+    timeline.scrollTop = restoreTop ?? (reset || bottom ? timeline.scrollHeight : y);
+    restoreTop = null;
+    if (focusItem && document.activeElement === document.body) {
+      const row = timeline.querySelector('[data-entry="'+CSS.escape(focusItem.entry)+'"]');
+      const target = row?.querySelector('[data-item="'+CSS.escape(focusItem.item)+'"]') ||
+        row?.querySelector('input:not(:checked),.check-toggle');
+      target?.focus({preventScroll:true});
+    }
+    focusItem = null;
+  }
+  function mark(node,text) {
+    const term = query.value.trim();
+    const at = term ? text.toLowerCase().indexOf(term.toLowerCase()) : -1;
+    if (at < 0) node.append(text);
+    else node.append(text.slice(0,at),el('mark','',text.slice(at,at+term.length)),text.slice(at+term.length));
+  }
+  function note(node,text) {
+    for (const part of text.split(/(https?:\/\/[^\s<>"']+)/gi)) {
+      if (!/^https?:\/\//i.test(part)) { mark(node,part); continue; }
+      const a = el('a');
+      a.href = part;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      mark(a,part);
+      node.append(a);
+    }
+  }
+  function checklist(node,e) {
+    const title = el('strong','check-title');
+    mark(title,e.text || 'Checklist');
+    node.append(title);
+    const done = e.items.filter(i=>i.checked);
+    const match = query.value.trim().toLowerCase();
+    const reveal = match && done.some(i=>i.text.toLowerCase().includes(match));
+    function item(i) {
+      const row = el('label','check-item'), box = el('input'), text = el('span');
+      box.type = 'checkbox';
+      box.dataset.item = i.id;
+      box.checked = !!i.checked;
+      box.onchange = () => {
+        if (document.activeElement === box && box.matches(':focus-visible'))
+          focusItem = {entry:e.id,item:i.id};
+        box.disabled = true;
+        save({action:'check-item',entry_id:e.id,version:e.version,item_id:i.id,checked:box.checked},
+          ()=>{ if (box.checked) expanded.delete(e.id); },
+          ()=>{ box.checked = !!i.checked; box.disabled = false; focusItem = null; });
+      };
+      mark(text,i.text);
+      row.append(box,text);
+      return row;
+    }
+    for (const i of e.items) if (!i.checked) node.append(item(i));
+    if (done.length === e.items.length) node.append(el('div','check-complete','Completed ✓'));
+    if (!done.length) return;
+    const completed = el('div','check-done');
+    const toggle = button('',()=>{
+      if (completed.hidden) expanded.add(e.id);
+      else expanded.delete(e.id);
+      display(completed.hidden);
+    },'check-toggle');
+    function display(open) {
+      completed.hidden = !open;
+      toggle.textContent = (open ? 'Hide' : 'Show')+' completed ('+done.length+')';
+      toggle.setAttribute('aria-expanded',String(open));
+      if (open && !completed.childElementCount) completed.append(...done.map(item));
+    }
+    display(!!reveal || expanded.has(e.id));
+    node.append(toggle,completed);
+  }
+  function bubble(e) {
+    const row = el('article','msg-row out'), body = el('div','msg-bubble');
+    row.dataset.entry = e.id;
+    if (e.reply_to) {
+      const quote = button(e.reply_target ? 'View replied entry' : 'Reply unavailable',()=>{
+        window.open('/api/spaces/entries/'+encodeURIComponent(e.reply_target)+'/open#entry','_blank','noopener');
+      },'space-quote');
+      quote.disabled = !e.reply_target;
+      body.append(quote);
+    }
+    if (e.items) checklist(body,e);
+    else {
+      const text = el('div','space-text');
+      note(text,e.text);
+      body.append(text);
+    }
+    const footer = el('footer','space-meta');
+    footer.append(el('small','',(e.pinned?'Pinned · ':'')+(e.edited_at?'Edited · ':'')+time.format(e.created_at)));
+    footer.append(button('•••',()=>entryActions(e),'space-more','Entry actions'));
+    body.append(footer);
+    row.append(body);
+    return row;
+  }
+  function setReply(e) {
+    reply = e;
+    $('space-reply').hidden = !e;
+    if (e) {
+      $('space-reply').replaceChildren(el('span','','Replying to '+(e.text || 'Checklist')),
+        button('✕',()=>setReply(null),'icon-btn','Cancel reply'));
+      input.focus();
+    }
+  }
+  function create(action,values,done) {
+    save({action,space_id:selected,...values,...(reply ? {reply_to:reply.id} : {})},()=>{
+      setReply(null);
+      resetFilters();
+      done();
+      timeline.scrollTop = timeline.scrollHeight;
+    });
+  }
+  $('space-composer').onsubmit = event=>{
+    event.preventDefault();
+    const text = input.value;
+    if (!text.trim() || !space) return;
+    create('create-entry',{text},()=>{
+      if (input.value === text) { input.value = ''; input.style.height = ''; }
+      input.focus();
+    });
+  };
+  input.onkeydown = event=>{
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      $('space-composer').requestSubmit();
+    }
+  };
+  input.oninput = ()=>{input.style.height = 'auto'; input.style.height = input.scrollHeight+'px';};
+
+  // Only one editor is mounted at a time. Live snapshots never replace its fields.
+  function panel(title,mode='edit') {
+    const form = el('form','space-form'), header = el('header','inspector-header');
+    const heading = el('h3','',title), body = el('div','inspector-body');
+    heading.id = 'space-heading';
+    header.append(heading,button('✕',()=>dialog.close(),'icon-btn','Close'));
+    const errorLine = el('div','space-error');
+    errorLine.id = 'space-error';
+    errorLine.setAttribute('role','alert');
+    form.append(header,body,errorLine);
+    form.onsubmit = event=>event.preventDefault();
+    form.autocomplete = 'off';
+    dialog.dataset.mode = mode;
+    dialog.replaceChildren(form);
+    if (!dialog.open) dialog.showModal();
+    return {form,body};
+  }
+  function editor(title,submit) {
+    const {form,body} = panel(title);
+    const actions = el('footer','space-bar');
+    const commit = el('button','btn-secondary','Save');
+    commit.type = 'submit';
+    actions.append(button('Cancel',()=>dialog.close()),commit);
+    form.append(actions);
+    form.onsubmit = event=>{
+      event.preventDefault();
+      if (!busy) submit();
+    };
+    return body;
+  }
+  function confirmRemoval(title,message,body) {
+    const view = panel(title);
+    view.body.append(el('p','',message),button('Cancel',()=>dialog.close()),
+      button('Delete permanently',()=>save(body,()=>{
+        dialog.close();
+        if (body.action === 'delete-space') select('');
+      }),'btn-ghost space-danger'));
+  }
+  function editSpace(s) {
+    const name = field('Space name',s?.name || '',160), icon = field('Icon (optional)',s?.icon || '',64);
+    const tag = field('Hashtag (optional)',s?.hashtag || '',128);
+    const body = editor(s?'Edit space':'New space',()=>{
+      const data = {icon:icon.value.trim()};
+      if (s?.id !== 'inbox') data.name = name.value;
+      if (s) save({action:'update-space',space_id:s.id,version:s.version,hashtag:tag.value,...data},()=>dialog.close());
+      else save({action:'create-space',...data},id=>{
+        dialog.close(); archived = false; listPages = []; select(id,true);
+      });
+    });
+    name.required = true;
+    if (s?.id !== 'inbox') body.append(name);
+    body.append(icon);
+    if (s) body.append(tag);
+    (s?.id === 'inbox' ? icon : name).focus();
+  }
+  function info() {
+    if (!space) return;
+    const s = space, {body} = panel('Space Info','info');
+    const profile = el('div','space-profile');
+    profile.append(...identity(s,'Created '+date.format(s.created_at)));
+    const update = values=>save({action:'update-space',space_id:s.id,version:s.version,...values},()=>dialog.close());
+    body.append(profile);
+    if (s.hashtag) body.append(el('strong','space-pin',s.hashtag));
+    body.append(el('div','',count+' '+(count === 1?'entry':'entries')),
+      button('Pinned entries',()=>{dialog.close(); resetFilters(); filter('pinned');}),
+      button(s.id === 'inbox'?'Edit icon and hashtag':'Edit space',()=>editSpace(s)),
+      button(s.pinned?'Unpin space':'Pin space',()=>update({pinned:!s.pinned})));
+    if (s.id !== 'inbox') body.append(
+      button(s.archived?'Restore space':'Archive space',()=>update({archived:!s.archived})),
+      button('Delete space',()=>confirmRemoval('Delete space?','Delete “'+s.name+'” and all '+count+' entries permanently?',
+        {action:'delete-space',space_id:s.id,version:s.version,confirm:s.id}),'btn-ghost space-danger'));
+  }
+  function entryActions(e) {
+    const {body} = panel('Entry actions','actions');
+    const ref = {entry_id:e.id,version:e.version};
+    const text = [e.text,...(e.items || []).map(i=>(i.checked?'☑ ':'☐ ')+i.text)].filter(Boolean).join('\n');
+    const close = fn=>()=>{dialog.close(); fn();};
+    body.append(el('p','space-preview',text.slice(0,120)),
+      button('Reply',close(()=>setReply(e))),
+      button('Copy text',close(()=>copy(text))),
+      button('Copy entry link',close(()=>copy(new URL(e.link,location.href).href,'Entry link copied'))),
+      button(e.pinned?'Unpin':'Pin',()=>save({action:'update-entry',...ref,pinned:!e.pinned},()=>dialog.close())),
+      button('Edit',()=>{
+        if (e.items) return editChecklist(e);
+        const text = field('Note',e.text,16000,'textarea');
+        text.rows = 6;
+        editor('Edit note',()=>save({action:'update-entry',...ref,text:text.value},()=>dialog.close())).append(text);
+        text.focus();
+      }),
+      button('Delete permanently',()=>confirmRemoval('Delete entry?','Permanently delete “'+text.slice(0,80)+'”?',
+        {action:'delete-entry',...ref,confirm:e.id}),'btn-ghost space-danger'));
+  }
+
+  function editChecklist(e) {
+    const title = field('Title (optional)',e?.text || '',240);
+    const rows = el('div','check-rows');
+    const body = editor(e?'Edit checklist':'New checklist',()=>{
+      const items = Array.from(rows.children,row=>{
+        const item = {text:row.querySelector('input').value.trim()};
+        if (row.dataset.id) item.id = row.dataset.id;
+        return item;
+      }).filter(item=>item.text);
+      if (!items.length) return error('Add at least one item.');
+      const values = {text:title.value,items};
+      if (e) save({action:'update-checklist',entry_id:e.id,version:e.version,...values},()=>dialog.close());
+      else create('create-checklist',values,()=>dialog.close());
+    });
+    function add(after,item={}) {
+      const row = el('div','check-row'), text = field('Item',item.text || '',2000);
+      if (item.id) row.dataset.id = item.id;
+      if (item.checked) {
+        row.classList.add('done');
+        text.setAttribute('aria-label','Completed item');
+      }
+      function move(up) {
+        const sibling = up ? row.previousElementSibling : row.nextElementSibling;
+        if (sibling) {
+          if (up) sibling.before(row);
+          else sibling.after(row);
+          text.focus();
+        }
+      }
+      row.append(text,button('↑',()=>move(true),'icon-btn','Move up'),
+        button('↓',()=>move(false),'icon-btn','Move down'),
+        button('✕',()=>{
+          const next = row.nextElementSibling || row.previousElementSibling;
+          row.remove();
+          (next || add()).querySelector('input').focus();
+        },'icon-btn','Remove item'));
+      text.onkeydown = event=>{
+        if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        add(row).querySelector('input').focus();
+      };
+      text.onpaste = event=>{
+        const raw = event.clipboardData?.getData('text/plain') || '';
+        if (!/[\r\n]/.test(raw)) return;
+        event.preventDefault();
+        const lines = raw.split(/\r\n?|\n/).map(s=>s.trim()).filter(Boolean);
+        if (!lines.length) return;
+        lines[0] = text.value.slice(0,text.selectionStart)+lines[0];
+        lines[lines.length-1] += text.value.slice(text.selectionEnd);
+        if (rows.childElementCount+lines.length-1 > 200 || lines.some(s=>s.length>2000))
+          return error('Use up to 200 items and 2,000 characters per item.');
+        text.value = lines.shift();
+        let last = row;
+        for (const line of lines) last = add(last,{text:line});
+        last.querySelector('input').focus();
+      };
+      if (after) after.after(row);
+      else rows.append(row);
+      return row;
+    }
+    for (const item of e?.items || [{}]) add(null,item);
+    body.append(title,rows,button('+ Add item',()=>add().querySelector('input').focus()));
+    rows.querySelector('input').focus();
+  }
+
+  function find() {
+    $('space-search').hidden = false;
+    $('space-find').setAttribute('aria-expanded','true');
+    query.focus();
+  }
+  function closeSearch() {
+    query.value = day.value = '';
+    $('space-search').hidden = true;
+    $('space-find').setAttribute('aria-expanded','false');
+    filter();
+  }
+  $('space-new').onclick = ()=>editSpace();
+  $('space-all').onclick = ()=>showList(false);
+  $('space-archived').onclick = ()=>showList(true);
+  $('space-name').onclick = $('space-info').onclick = info;
+  $('space-back').onclick = ()=>select('');
+  $('checklist-new').onclick = ()=>{if (space) editChecklist();};
+  $('space-find').onclick = ()=>$('space-search').hidden ? find() : closeSearch();
+  $('space-clear').onclick = closeSearch;
+  query.oninput = ()=>{
+    cursor = {};
+    controller?.abort();
+    changed();
+  };
+  day.onchange = ()=>filter();
+  for (const chip of $('space-categories').children) chip.onclick = ()=>filter(chip.dataset.category);
+  function key(event) {
+    if (dialog.open || event.isComposing || event.defaultPrevented || !selected) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (!$('space-search').hidden) closeSearch();
+      else if (reply) setReply(null);
+      else back();
+    } else if (((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') ||
+      (event.key === '/' && !event.target.matches('input,textarea'))) {
+      event.preventDefault();
+      find();
+    }
+  }
+  window.addEventListener('pageshow',changed);
+  document.addEventListener('visibilitychange',()=>{if (!document.hidden) changed();});
+  return {enter,leave,changed,back,key};
+};

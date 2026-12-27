@@ -3128,7 +3128,7 @@ app.use(express.static(path.join(__dirname, "public")));
 live.install(app);
 photos.install(app);changes.install(app);
 inbox.install(app);
-installSpaces(app,db);
+installSpaces(app,db,emitSSE);
 app.use(['/api/send-media','/api/send-text','/api/chats/start-number','/api/message-action'],(req,res,next)=>{outboundRequests++;res.once('close',()=>outboundRequests--);next();});
 
 app.get("/api/status", (req, res) => {

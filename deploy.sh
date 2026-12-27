@@ -22,7 +22,7 @@ KIT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 APP=/opt/wa-archiver DATA=/var/lib/wa-archive ENVFILE=/etc/wa-archiver.env
 CONFIG=$USER_HOME/.config/rclone/rclone.conf
 units=(wa-rclone-media.service wa-archiver.service)
-public=(index.html app.js conversation.js archive-tools.js sidebar.js desktop-alerts.js notification-worker.js styles.css manifest.webmanifest favicon.ico icon-32.png icon-192.png icon-512.png apple-touch-icon.png)
+public=(index.html spaces.js spaces.css app.js conversation.js archive-tools.js sidebar.js desktop-alerts.js notification-worker.js styles.css manifest.webmanifest favicon.ico icon-32.png icon-192.png icon-512.png apple-touch-icon.png)
 modules=(spaces.js archive-search.js server.js socket-retry.js video-pairs.js live-chat.js archive-changes.js profile-cache.js inbox.js erase-store.js erasure.js bot-content.js bot-recovery.js baileys-bot-compat.js direct-alerts.js archive-utils.js archive-storage.js group-retention.js)
 tests=(spaces.test.js search.test.js bot.test.js inbox.test.js direct-alerts.test.js archive-features.test.js storage.test.js group-retention.test.js socket-retry.test.js)
 files=(package.json package-lock.json "${modules[@]}" "${public[@]/#/public/}" "${tests[@]/#/tests/}" tests/faults.py install/validate-auth.py install/validate-db.cjs)

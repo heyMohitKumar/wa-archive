@@ -190,6 +190,11 @@ const privatePost=async body=>{
 };
 const privateEntry=await privatePost({action:'create-entry',space_id:'inbox',text:'Private fixture'});
 await privatePost({action:'update-entry',entry_id:privateEntry,version:1,text:'Edited fixture',pinned:true});
+const privateList=await privatePost({action:'create-checklist',space_id:'inbox',items:[{text:'One'},{text:'Two'}]});
+const privateItems=(await (await fetch(url+'/api/spaces/entries/'+privateList)).json()).entry.items;
+await privatePost({action:'check-item',entry_id:privateList,version:1,item_id:privateItems[0].id,checked:true});
+await privatePost({action:'update-checklist',entry_id:privateList,version:2,items:
+  privateItems.slice().reverse().map(({id,text})=>({id,text}))});
 const privateContext=await (await fetch(url+'/api/spaces/entries/'+privateEntry)).json();
 assert.equal((await fetch(url+privateContext.entry.link)).status,200);
 await new Promise(setImmediate);
@@ -412,6 +417,8 @@ assert.equal(await duringDeletion,true);
 const restored=new Database(path.join(RCLONE_REMOTE,'_System_Backup','archive.sqlite'),{readonly:true,fileMustExist:true});
 try{
   validateSpaces(restored);
+  assert.deepEqual(restored.prepare('SELECT text,checked FROM checklist_items WHERE entry_id=? ORDER BY position').all(privateList),
+    [{text:'Two',checked:0},{text:'One',checked:1}]);
   assert.deepEqual(restored.prepare('SELECT space_id,text,pinned FROM space_entries WHERE id=?').get(privateEntry),
     {space_id:'inbox',text:'Edited fixture',pinned:1});
   assert.equal(restored.prepare("SELECT count(*) FROM messages WHERE typeof(chat_id)='blob'").pluck().get(),0);

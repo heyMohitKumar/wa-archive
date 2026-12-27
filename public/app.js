@@ -6,7 +6,7 @@
     theme: localStorage.getItem("wa_archive_theme") || "dark",
     status: { state: "connecting", qr: null, qrDataUrl: null, pendingMediaDownloads: 0, stats: null },
     chats: [],
-    primaryMode: "chats", // conversation list (Chats or Groups) | vault
+    primaryMode: "chats", // conversation list (Chats or Groups) | spaces | vault
 
     activeChat: null,
     activeChatDetails: null,
@@ -68,6 +68,7 @@
   const mobileLayout=window.matchMedia('(max-width:820px), (pointer:coarse) and (max-width:1024px) and (max-height:540px)');
   const isMobile=()=>mobileLayout.matches;
   const liveUI = window.archiveConversation({state,isMobile,toast:showToast,onCanonical:adoptChat,onReceiptUpdate:refreshOpenMessageInfo});
+  const spacesUI = window.archiveSpaces({isMobile,toast:showToast,copy:copyToClipboard});
   const archiveUI=window.archiveTools({state,toast:showToast,loadChats,loadDetails:loadChatDetails,renamedContact,deleted,reloadMessages:()=>loadMessages({isLiveRefresh:true})});
 
   const alerts=window.archiveDesktopAlerts({view:()=>chatStageEl.getClientRects().length&&!(isMobile()&&state.inspectorOpen)&&!document.querySelector('dialog[open],.modal-overlay:not(.hidden)')?state.activeChat?.chat_id:null,
@@ -278,6 +279,7 @@
 
   // --- MOBILE NAVIGATION & HISTORY ---
   function setMobilePane(pane, pushHistory = false) {
+    if (state.primaryMode === 'spaces') return;
     appEl.setAttribute("data-mobile-pane", pane);
     if (pane === "sidebar") sidebar.restoreScroll();
     if (pushHistory && isMobile() && pane === "chat" && !history.state?.waPane) {
@@ -312,6 +314,7 @@
       closeStatusModal();
       return;
     }
+    if (state.primaryMode === "spaces") return spacesUI.back();
     if (state.inspectorOpen && isMobile()) {
       toggleInspector(false);
       return;
@@ -546,7 +549,7 @@
     // A search result, Vault jump or notification can belong to either
     // section. Keep both sections' filters and the global result set intact.
     const owner = chat.is_group ? "groups" : "chats";
-    if (state.primaryMode === "vault" || sidebar.section !== owner) {
+    if (state.primaryMode !== "chats" || sidebar.section !== owner) {
       sidebar.choose(owner);
       setSection("chats");
     }
@@ -2294,9 +2297,10 @@
   }
 
   function setSection(mode) {
+    if (state.primaryMode === "spaces" && mode !== "spaces") spacesUI.leave();
     state.primaryMode = mode;
     const groups = sidebar.section === "groups";
-    const section = mode === "vault" ? "vault" : sidebar.section;
+    const section = mode === "chats" ? sidebar.section : mode;
     appEl.dataset.section = section;
     for (const button of $("archive-nav").querySelectorAll("[data-section]")) {
       if (button.dataset.section === section) button.setAttribute("aria-current", "page");
@@ -2335,6 +2339,15 @@
   function navigate(section) {
     if (section === "vault" && state.primaryMode === "vault") return;
     if (state.inspectorOpen) toggleInspector(false);
+    if (section === "spaces") {
+      if (state.primaryMode === "spaces") return;
+      ++openRequest;
+      sidebar.saveScroll();
+      setSection("spaces");
+      spacesUI.enter();
+      liveUI.refresh();
+      return;
+    }
     if (section === "vault") {
       ++openRequest;
       sidebar.saveScroll();
@@ -4140,6 +4153,10 @@
 
     // Keyboard shortcuts
     window.addEventListener("keydown", (e) => {
+      if (state.primaryMode === "spaces" && $("status-modal").classList.contains("hidden")) {
+        spacesUI.key(e);
+        return;
+      }
       if (e.key === 'Escape' && (e.defaultPrevented || e.isComposing || e.repeat || document.querySelector('dialog[open]'))) return;
       if (!$("lightbox-modal").classList.contains("hidden")) {
         if (e.key === "Escape") { e.preventDefault(); closeLightbox(); }
@@ -4367,11 +4384,12 @@
     // Subscribe BEFORE the snapshot, so a message landing during initial load is
     // either in the snapshot or in its overlay. Still permit browsing if SSE is offline.
     const fallback=setTimeout(()=>{loadStatus();loadChats();},1500);
-    es.onopen=()=>{resetPages();sidebar.invalidate();connectedFeed=true;clearTimeout(fallback);resync().catch(()=>{});refreshMatches();if(state.viewingHistoricalSlice||state.searchResults||state.vaultItems.length)scheduleMetadata();};
+    es.onopen=()=>{spacesUI.changed();resetPages();sidebar.invalidate();connectedFeed=true;clearTimeout(fallback);resync().catch(()=>{});refreshMatches();if(state.viewingHistoricalSlice||state.searchResults||state.vaultItems.length)scheduleMetadata();};
     es.onerror=()=>{connectedFeed=false;renderSystemStatus();resetPages();liveUI.disconnect();};
     es.onmessage = (e) => {
       try {
         const payload = JSON.parse(e.data);
+        if(payload.type==='spaces_changed'){spacesUI.changed();return;}
         if(payload.type==='inbox_receipt'){
           recentPages.delete(payload.chat_id);
           sidebar.receipt(payload);
@@ -4413,6 +4431,7 @@
   bindEvents();
   setSection("chats");
   updateMainStageVisibility();
+  if (history.state?.waSpace) navigate("spaces");
   alerts.boot();
   connectSSE();
 })();

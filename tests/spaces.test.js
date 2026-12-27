@@ -59,7 +59,7 @@ test('A: additive upgrade, protected Inbox, legacy restore, restart and verified
   const db = new Database(file);
   try {
     // Recreate the pre-Spaces shape of the archive with both search indexes.
-    db.exec(`DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
+    db.exec(`DROP TABLE checklist_items; DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
       INSERT INTO chats(chat_id,display_name,is_group,folder_rel_path) VALUES('fixture@g.us','Team',1,'Groups/Team');
       INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content)
         VALUES('fixture@g.us','one','2026-12',1797000000,'legacy invoice');
@@ -85,7 +85,8 @@ test('A: additive upgrade, protected Inbox, legacy restore, restart and verified
     await post({...update,archived:true},403);
     await post({...update,action:'delete-space',confirm:'inbox'},403);
     await post({action:'create-space',name:' iNBox '},409);
-    await post({...update,icon:'📌',pinned:true});
+    await post({...update,icon:'📌',pinned:true,hashtag:'#लेखा_1'});
+    await post({...update,version:2,hashtag:'#bad tag'},400);
     id = await post(action,200,key);
     const reader = new Database(file);
     try { await reader.backup(path.join(dir,'snapshot.sqlite')); } finally { reader.close(); }
@@ -100,6 +101,7 @@ test('A: additive upgrade, protected Inbox, legacy restore, restart and verified
     const {space,entries} = await next.get('/inbox/entries');
     assert.equal(space.icon,'📌');
     assert.equal(space.pinned,1);
+    assert.equal(space.hashtag,'#लेखा_1');
     assert.equal(entries.length,1);
     assert.equal(entries[0].id,id);
     assert.equal((await fetch(next.url+entries[0].link)).status,200);
@@ -137,7 +139,9 @@ test('E: durable links, independent copies, safe retries, version checks and per
     await post(update);
     await post({...update,text:'stale'},409);
     await post({action:'move-entry',entry_id:id,version:2,destination});
-    await post({action:'update-space',space_id:destination,version:2,name:'New <name>',archived:true});
+    await post({action:'update-space',space_id:destination,version:2,name:'New <name>',archived:true,hashtag:'#Travel'});
+    const inbox = (await get('/inbox/entries')).space;
+    await post({action:'update-space',space_id:'inbox',version:inbox.version,hashtag:'travel'},409);
     assert.equal((await get('?archived=1')).spaces[0].id,destination);
     const moved = await read(id);
     assert.equal(moved.created_at,original.created_at);
@@ -221,4 +225,94 @@ test('L/E: disconnected private history, ties, same-space replies and resource b
     assert.equal(around.before.at(-1).id,'e099');
     assert.equal(around.after[0].id,'e101');
   } finally { await app.stop(); }
+});
+
+test('F: checklist ordering, hidden search, completion, recovery and independent copies',async t => {
+  const dir = await fixture(t);
+  const app = await start(dir);
+  const {get,post,url} = app;
+  const create = {action:'create-checklist',space_id:'inbox',items:[{text:'Milk'},{text:'Rice'},{text:'दूध'}]};
+  let id, saved;
+  try {
+    const controller = new AbortController();
+    const stream = await fetch(url+'/api/events',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])});
+    const events = (async () => {
+      let data = '';
+      for await (const chunk of stream.body) {
+        data += Buffer.from(chunk).toString();
+        const change = data.split('\n').find(line=>line.startsWith('data: ') && line.includes('spaces_changed'));
+        if (change) return JSON.parse(change.slice(6));
+      }
+    })();
+    try {
+      await post({...create,items:[]},400);
+      await post({...create,items:[{text:' '}]},400);
+      await post({...create,items:[{text:'x',checked:true}]},400);
+      const key = token();
+      id = await post(create,200,key);
+      assert.deepEqual(await events,{type:'spaces_changed'});
+      assert.equal(await post(create,200,key),id);
+      await post({...create,items:[{text:'other'}]},409,key);
+    } finally { controller.abort(); }
+    const read = async (target=id) => (await get('/entries/'+target)).entry;
+    const [a,b,c] = (await read()).items;
+    const tick = {action:'check-item',entry_id:id,version:1,item_id:b.id,checked:true};
+    await post(tick);
+    await post({...tick,item_id:c.id},409);
+    const update = {action:'update-checklist',entry_id:id,version:2,text:'Groceries'};
+    const edit = ({id,text})=>({id,text});
+    await post({...update,items:[edit(a),edit(a)]},400);
+    await post({...update,items:[{id:'unknown',text:'x'}]},400);
+    assert.deepEqual((await read()).items.map(x=>x.checked),[0,1,0]);
+    await post({...update,items:[edit(c),{id:b.id,text:'Brown rice'},edit(a)]});
+    await post({...tick,version:3,item_id:c.id});
+    await post({...tick,version:4,item_id:a.id});
+    const done = await read();
+    assert.ok(done.items.every(item=>item.checked));
+    assert.deepEqual(done.items.map(item=>item.id),[c.id,b.id,a.id]);
+    const html = await (await fetch(url+done.link)).text();
+    assert.match(html,/Completed ✓/);
+    assert.match(html,/Show completed \(3\)/);
+    for (const q of ['दूध','RICE','oceries']) {
+      const page = await get('/inbox/entries?category=checklists&q='+encodeURIComponent(q));
+      assert.equal(page.count,1);
+      assert.equal(page.entries[0].id,id);
+    }
+    assert.deepEqual((await get('/inbox/entries?q=absent')).entries,[]);
+    await post({action:'update-entry',entry_id:id,version:5,text:'cannot overwrite'},400);
+    const copy = await post({action:'copy-entry',entry_id:id,version:5,destination:'inbox'});
+    const items = (await read(copy)).items;
+    assert.ok(items.every(item=>item.checked && !done.items.some(original=>original.id===item.id)));
+    await post({...tick,version:5,item_id:items[0].id},400);
+    await post({...tick,version:5,checked:false});
+    assert.ok((await read(copy)).items.every(item=>item.checked));
+    await post({action:'delete-entry',entry_id:copy,version:1,confirm:copy});
+    await post({action:'update-entry',entry_id:id,version:6,pinned:true});
+    saved = await read();
+    assert.deepEqual(saved.items.map(i=>i.checked),[1,0,1]);
+    assert.equal((await get('/inbox/entries?category=pinned')).entries[0].id,id);
+  } finally { await app.stop(); }
+  validator(filename(dir));
+  const restart = await start(dir);
+  try { assert.deepEqual((await restart.get('/entries/'+id)).entry,saved); }
+  finally { await restart.stop(); }
+  const db = new Database(filename(dir));
+  try {
+    assert.equal(db.prepare('SELECT count(*) FROM checklist_items').pluck().get(),3);
+    db.exec('DELETE FROM checklist_items');
+    validator(filename(dir),false);
+  } finally { db.close(); }
+});
+
+test('F: a milestone 1 database upgrades twice without changing text entries',async () => {
+  const db = new Database(':memory:');
+  try {
+    migrateSpaces(db);
+    db.exec("DROP TABLE checklist_items; DROP INDEX spaces_hashtag; ALTER TABLE spaces DROP COLUMN hashtag; INSERT INTO space_entries(id,space_id,text,created_at) VALUES('old','inbox','Legacy',1)");
+    validateSpaces(db,true);
+    migrateSpaces(db);
+    migrateSpaces(db);
+    validateSpaces(db);
+    assert.deepEqual(db.prepare('SELECT id,text,kind FROM space_entries').get(),{id:'old',text:'Legacy',kind:'text'});
+  } finally { db.close(); }
 });

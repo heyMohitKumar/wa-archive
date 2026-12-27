@@ -15,6 +15,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/spaces.css" />
 </head>
 <body>
   <div id="app" class="app-shell" data-mobile-pane="sidebar" data-section="chats">
@@ -34,6 +35,12 @@
         </span>
         Groups
       </button>
+      <button type="button" class="nav-item" data-section="spaces" id="tab-mode-spaces" aria-controls="spaces-stage" title="Spaces">
+        <span class="nav-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 3 2 8l10 5 10-5-10-5ZM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>
+        </span>
+        Spaces
+      </button>
       <button type="button" class="nav-item" data-section="vault" id="tab-mode-vault" aria-controls="vault-stage" title="Files Vault">
         <span class="nav-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l2.5 2.5H20a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/><path d="M2 10h20"/></svg>
@@ -51,6 +58,57 @@
         <span>System <span class="backup-label">&amp; Backup</span></span>
       </button>
     </nav>
+    <section id="spaces-stage" aria-label="Private spaces">
+      <aside id="space-sidebar" aria-label="Spaces">
+        <header class="space-bar">
+          <h2>Spaces</h2>
+          <button id="space-new" class="btn-secondary">+ New space</button>
+        </header>
+        <div class="space-filters">
+          <button class="chip active" id="space-all" aria-pressed="true">All</button>
+          <button class="chip" id="space-archived" aria-pressed="false">Archived</button>
+        </div>
+        <div id="space-list"></div>
+      </aside>
+      <div id="space-empty">
+        <svg viewBox="0 0 24 24" width="56" height="56" aria-hidden="true"><path d="M12 3 2 8l10 5 10-5-10-5ZM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>
+        <h2>Private spaces</h2><p>Choose a space to save notes and checklists in your archive.</p>
+      </div>
+      <section id="space-thread" aria-label="Private conversation" hidden>
+        <header class="space-bar">
+          <button class="icon-btn" id="space-back" aria-label="Back to spaces">
+            <svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+          </button>
+          <button id="space-name" title="Space Info"></button>
+          <button class="icon-btn" id="space-find" aria-label="Search this space" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+          </button>
+          <button class="icon-btn" id="space-info" aria-label="Space Info">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.5"/></svg>
+          </button>
+        </header>
+        <div id="space-search" hidden>
+          <input id="space-query" type="search" maxlength="160" placeholder="Search" aria-label="Search entries" autocomplete="off">
+          <input id="space-day" type="date" aria-label="Entry date in India">
+          <button class="icon-btn" id="space-clear" aria-label="Close search">✕</button>
+        </div>
+        <div class="space-filters" id="space-categories">
+          <button class="chip active" data-category="all" aria-pressed="true">All</button>
+          <button class="chip" data-category="checklists" aria-pressed="false">Checklists</button>
+          <button class="chip" data-category="pinned" aria-pressed="false">Pinned</button>
+        </div>
+        <div id="space-history" tabindex="0" aria-label="Entries"></div>
+        <div id="space-reply" hidden></div>
+        <form id="space-composer" autocomplete="off">
+          <button type="button" class="icon-btn" id="checklist-new" aria-label="New checklist" title="New checklist">
+            <svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5m3 3h9M3 13l2 2 4-5m3 3h9M3 20l2 2 4-5m3 3h9"/></svg>
+          </button>
+          <textarea rows="1" id="space-input" maxlength="16000" placeholder="Write a private note" aria-label="Private note"></textarea>
+          <button class="btn-secondary" id="space-save">Save</button>
+        </form>
+      </section>
+      <dialog id="space-dialog" aria-labelledby="space-heading"></dialog>
+    </section>
     <!-- LEFT SIDEBAR -->
     <aside class="sidebar" id="sidebar" aria-label="Conversations">
       <header class="sidebar-top">
@@ -696,6 +754,7 @@
   <script src="/archive-tools.js" defer></script>
   <script src="/sidebar.js" defer></script>
   <script src="/desktop-alerts.js" defer></script>
+  <script src="/spaces.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>
