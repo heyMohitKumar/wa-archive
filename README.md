@@ -1,0 +1,255 @@
+# WhatsApp AI Backup System & Interactive Web Archive
+
+A low-memory WhatsApp archiver for Linux VMs, backed by Google Drive and accessible through a private web UI.
+
+## Live deployment and project repository
+
+**GCP is the only running WhatsApp writer.** The GCP `e2-micro` in `us-east1-b` runs the archive from `/opt/wa-archiver`. Confirm the target with `tailscale ip -4` before deploying; the GCP and Azure hosts have the same OS hostname. Keep the Azure fallback stopped and disabled, with its original data intact.
+
+**`gdrive:WhatsApp-Archive/_System_Project` is the VM project repository.** Its local deployment copy is `~/kit` on GCP. For each update, compare the live files, kit and Drive first, preserve rollback copies, test the changes, and update the kit with the verified deployed files. Include the documentation, tests and any changes to the installer, dependency lockfile or systemd services. Copy only the intended project changes to Drive and verify the complete repository:
+
+```bash
+/opt/wa-archiver/runtime/bin/rclone check "$HOME/kit" gdrive:WhatsApp-Archive/_System_Project \
+  --exclude '/auth_info/**' --exclude '/rclone/**' --checkers 2
+```
+
+Resolve differences before marking the update complete. Leave the legacy `auth_info/` and `rclone/` directories alone. The current database and paired WhatsApp session belong in `_System_Backup`.
+
+---
+
+## 🌟 Architecture & Cost Optimization
+
+- **Outbound connectivity**: GCP uses an ephemeral external IPv4 address on the Standard network tier.
+- **Private access**: Use Tailscale SSH and Tailscale Serve HTTPS. Public SSH, application and media ports stay closed. The rclone media service listens on loopback.
+- **Low RAM Footprint**: Single Node.js process + Baileys v7 + SQLite WAL on a 1 GB Linux instance. The service limits glibc arenas and uses a 2 MiB V8 semi-space while keeping the 384 MiB old-space ceiling. Resident memory varies with traffic and background work.
+- **Dual-Layer Storage**: Text and search index (FTS5) are stored locally in SQLite; media is buffered for 30 minutes locally and migrated to Google Drive automatically via Rclone.
+- **Gemini / AI-Optimized Transcripts**: Every message carries its full ISO timestamp (`[YYYY-MM-DD HH:MM:SS]`) so RAG chunking never loses date context, and every saved attachment embeds a permanent clickable Google Drive File ID link (`https://drive.google.com/file/d/<ID>/view`).
+- **Mobile + Desktop Web Vault & Messenger**: Responsive `100dvh` UI with full outbound WhatsApp messaging (text, quoted replies, multi-file attachments, clipboard screenshot paste, drag-and-drop, and messaging new phone numbers), advanced multi-filter search, photo Lightbox with `±90°` rotation & zoom, monthly `.md` transcript viewer, and zero-RAM-bloat streaming `.zip` bulk media downloads.
+
+---
+
+## Recovery and health checks
+
+Use the System & Backup dialog or `GET /api/status` on loopback or Tailscale. Tailnet access is account access: restrict TCP 3000 in the tailnet policy. The service checks its local interface and browser origins. It has no separate web login. Never include `auth_info`, `rclone`, the database or temporary media in a source export.
+
+New attachments use readable labels and a 96-bit tag from the chat and message IDs. Older six-character labels remain valid. The browser resolves a saved attachment by its message IDs; path-only links are still supported. Local outbox files stay until a checksum check passes and they age past 30 minutes. Unmatched files are retained. Inspect `outbox.unknown`, `storagePending` and `transcriptPending` if sync stalls. A persistent destination conflict requires manual verification; don't delete either side to force a retry.
+
+The inbox loads 250 messages per page. It prioritizes visible originals and uses up to two spare fetch slots for nearby photos after the chat settles. Data Saver and 2G disable this extra look-ahead. Recently received photos can include an uncropped, display-sized preview from the verified local file while the full original loads. The optional Sharp codec processes one preview at a time with its operation cache off. The server keeps only the preview for local arrivals (30 minutes), and can reuse verified Drive originals up to 1 MiB each for 15 minutes. Both share an 8 MiB / 96-entry RAM limit. Copies in progress from Drive have a separate 2 MiB budget; excess requests stream normally. No additional media is written to disk or backups. Direct downloads, range reads and ZIPs still use the original storage path.
+
+**Connection recovery:** The systemd service gives Node's dual-address TCP attempts 4 seconds instead of 250 ms, allowing retransmission before falling back to an unreachable IPv6 route on an IPv4-only VM. Short network interruptions (408/428) retry first at 3–5 seconds and 10–12 seconds, then every 28–30 seconds. After 10 minutes of continuous failure the delay increases in stages to five minutes. Other errors keep a separate backoff; three consecutive 405 responses trigger a 30–60 minute cooldown. Logout stops automatic retries. Each socket releases its key-cache timer on exit. The journal reports the retry wait and a sanitized reason. `GET /api/status` includes the latest incident since process startup in `lastDisconnect` and current process/cache measurements in `memory`. Array buffers are included in external memory; these counters are not additive. No history or extra monitoring service is retained.
+
+Switching tabs keeps up to eight recent first pages in this tab's memory for up to 15 minutes (384 Ki characters per page). Reopening a page older than 30 seconds displays it first and rechecks it at low priority. Changed chats are invalidated by live events. Going offline, freezing, leaving the page or losing the live feed clears the cache. No message pages are stored on disk.
+
+Download attempts persist, with increasing delays and an eight-attempt budget. `downloadsStopped` flags exhausted work. Pending moves automatically resume; a delete can be retried after a move finishes. `archive_work`, `storage_jobs` and `participant_work` are part of the database backup. Keep the existing local data directory for upgrades. A Drive backup cannot recover local attachments still waiting for their first upload.
+
+The last full backup timestamp advances only after both database copies and the auth bundle are verified. `backup.database` and `backup.session` describe the latest attempt. A submitted send and a confirmed archive insert are separate events. Check WhatsApp before manually resending an uncertain message. The service records operation tokens but never replays sends.
+
+WhatsApp dual-upload videos share one player in chat, search and Files Vault. The browser chooses HD when supported and falls back to the compatible version if HEVC is unavailable or opens as audio only. Both downloads are available. Grouping is display-only: the archive retains both message IDs, original files and transcript links, without transcoding. Older uploads without a parent key require complementary WhatsApp video markers and an unambiguous match; timestamps alone never group videos.
+
+## Choosing a new VM
+
+The kit is portable; the installer does not call a cloud provider's API. Provide outbound internet, keep the UI private, and check your provider's current disk, IP and egress charges. See **Deploy or migrate to a small VM** below for the actual cutover steps.
+
+---
+
+## 📁 Google Drive Directory Structure
+
+### Conversation controls
+
+**Navigation.** Use the left rail on desktop or the bottom bar on a phone. **Chats** contains individual conversations. **Groups** contains group conversations. Each section has its own All, Unread, Archived and With Files views and remembers its filter, page and scroll position while the tab stays open. In Chats, **More filters** contains Contacts, With Files and Unsaved ID. The heading shows totals for that section’s inbox or its archive. **Search entire archive** and **Files Vault** cover both sections, including archived conversations. Opening a result switches to the conversation’s section. On phones, use the back arrow to return to the list.
+
+**System & Backup.** The dot shows the connection (green for live, amber while connecting or interrupted, red when logged out). The cloud shows the last reported database and session backup: a check for verified, dots for pending or unknown, and an exclamation for a failed or overdue backup. Open it to refresh the status, see the last verified time, manage privacy or start a backup. Navigation uses the existing status and event stream without background polling.
+
+**Desktop alerts.** Open **System & Backup**. Under **On this browser**, enable **Desktop notifications (direct chats only)** and allow the browser prompt. Sound is optional. Keep at least one archive tab open. A live incoming direct message produces one native notification per browser profile/origin; a focused tab displaying that conversation suppresses it. Groups, quiet archives, outgoing messages, edits, revokes and offline/history imports do not generate alerts. The tab title shows the total unarchived direct unread **messages** across all pages, even without permission. Audio may require a click in the tab after reload.
+
+OS notifications require HTTPS or localhost. Use the private HTTPS URL shown by `tailscale serve status` on the live GCP VM. Windows notification settings and Do Not Disturb still apply.
+
+If a direct bot delivery has a Signal session error, the archiver can request the original by its observed ID from the paired phone (up to eight in a batch). Only returned WhatsApp messages are archived, using their own sender and timestamp. A wire failure alone is not proof that the bot answered.
+
+**Missing bot replies.** After a new direct bot prompt remains unanswered in the archive for 20 seconds, the companion asks the linked phone for up to 16 recent messages from that chat. **Chat Info → Request recent replies from phone** makes the same request. Requests are limited to once per bot chat per two minutes. A sent request does not mean the phone shared the reply. Another option is to use **Reply** on the missing answer on the phone: this gives the archive a real later message as a history cursor. If only a quote is shared, clicking its preview in your outgoing message displays the quoted text supplied by the phone, without making up an original timestamp or a second message.
+
+**Meta AI / Muse.** Direct bot addresses are conversations of their own. A sent message uses the recipient, never the sender's PN/LID, to select its conversation. Readable AI replies (including rich response submessages and streaming edits) use the same archive, search and transcript pipeline as other messages. A direct placeholder can be filled by a later readable update. If the linked device receives only an unsupported encrypted bot envelope, the timeline identifies the content as unavailable; it does not contain a recovered reply. `/api/status` → `botArchive` reports per-process event counts without message text or identifiers.
+
+The pinned Baileys `7.0.0-rc14` decoder needs a small routing compatibility patch. `npm install` applies `baileys-bot-compat.js`; the script checks the upstream source checksums and is idempotent. It preserves the recipient on phone echoes, accepts plaintext `@bot` messages and leaves unsupported bot encryption on the missing-secret acknowledgement path. When upgrading Baileys, review this patch and run `node --test tests/*.js` before deploying.
+
+**Inbox lifecycle.** In Chat Info choose **Archive quietly** to hide a conversation and its unread badge. Find it under **Chats → Archived** or **Groups → Archived**. Incoming messages are still saved. Global Search, Files Vault, downloads, transcripts and the Drive master index include quiet conversations. Choose **Chat Info → Move to inbox** or send a new message to return a conversation to its own inbox. An old history replay does not reopen it.
+
+**Group retention.** All groups (including pinned and archived groups) keep two calendar months of messages and attachments. Once a day the server removes messages strictly before midnight IST on the corresponding date two months ago, clamped to the last day of the target month. For example, on December 14 it keeps October 14 onward. History replay uses the same cutoff. It preserves group membership, settings, private conversations, phone messages and newer messages including their own quotes. Full expired transcript months are removed; mixed months are regenerated. Existing backups rotate normally.
+
+The service checks at startup and every 15 minutes until successful, after a verified recent backup. It verifies Drive ownership and file identities, protects remaining references, and records pending file deletions in `archive_work` in the same SQLite transaction as message removal. Only the exact listed files go to Drive Trash (normally freed after 30 days). A missing identity, conflicting path or pending rename holds that group for retry. Inspect `groupRetention` in `/api/status` for the last cutoff (Unix seconds), result, held work and pending files. Offline `WA_SKIP_SOCKET=1` fixtures do not schedule cleanup.
+
+**Delete permanently** shows the chat name and asks you to choose **Cancel** or **Delete permanently**. No typing is required. The server checks the name, conversation identity, linked contacts and local ownership. A send in progress, a pending move or a conflicting local owner can block confirmation. Once accepted, removal is irreversible. The conversation disappears from Chats or Groups, search and Files Vault without waiting for Drive. Old history stays blocked by hashed replay markers. New messages can start a separate conversation with a different folder.
+
+**System & Backup → Pending permanent deletions** tracks cleanup. SQLite records the job and detaches the old messages in the same transaction. The service securely removes remaining records and search entries in small batches, then checks Drive and removes verified files, local copies and the old master index entry. Database backups wait for local record cleanup. Drive verification runs behind ongoing uploads and starts from a fresh inventory on every retry. A duplicate, shortcut, changed identity or unrecognized file pauses destructive work. Keep both copies while investigating any conflict. The queue survives restarts and retries automatically; **Retry storage cleanup** requests another check.
+
+Deletion does not rewrite backups. The next successful backup taken after deletion updates `_System_Backup/archive.sqlite`; the seven most recent daily snapshots are retained as usual. A pre-deletion snapshot (including a separately kept local rollback copy) may still contain the chat and will not have its new replay markers. Use a post-deletion backup to restore the deleted state. Deletion does not affect phones or independent downloads.
+
+The sidebar uses `/api/chats?section=chats|groups&filter=…`. SQLite applies the section and filter before cursor pagination (50 rows). Only the selected list is mounted. One page per visited section can be reused, with coalesced SSE updates and a refresh after a stream reconnect. Global search, chat lookups by ID and the directory pickers are independent of the sidebar.
+
+- Chat Info lets you pin chats and groups or rename an individual contact **in the archive**. Pins persist on the VM. Save updates the archive name and search index together and queues Drive work in SQLite. Chat Info shows when folder sync is pending. The worker verifies folder IDs from their parent listing, retries on reconnect and every five minutes, and leaves ambiguous destinations untouched. Archive names survive ordinary syncs and LID resolution; a subsequent phone address-book rename can update them.
+- Sidebar badges count observed incoming messages, not imported history. Opening a focused chat or group at the bottom of its unfiltered timeline clears its whole **archive** badge, even while WhatsApp reconnects. When browsing older or filtered messages, only visible messages are acknowledged. The separate **Send WhatsApp read receipts for visible messages** setting only shares receipts for messages actually visible while connected. Phone read events still update open tabs.
+- Message actions (`•••`) offer **Edit** on your text for 15 minutes and **Delete for everyone** on your messages for up to 60 hours, subject to WhatsApp accepting the request. An observed revoke annotates the archived copy, its transcript and search result. It does not erase already archived text or files. There is no reconstruction of content the archive never received.
+- Sidebar avatars use cache-only batches for visible rows first, then the rest of the current 50-chat page while idle. Missing thumbnails use the normal paced WhatsApp lookup, one at a time. Hidden tabs, Data Saver and 2G skip background preloading. The chat header and Chat Info reuse loaded pictures. Up to 160 thumbnails are cached in `profile-cache.sqlite`. Clicking a profile picture opens the full-resolution WhatsApp image (`profilePictureUrl(jid, 'image')` with `'preview'` fallback, bounded to 32 full-res entries) in the Lightbox.
+- The image Lightbox supports smooth zoom controls (`−`, `100%` reset, `+`, click/tap toggle, Ctrl+wheel, and pinch-to-zoom), mouse/touch drag-to-pan and wheel scrolling in all directions alongside `±90°` rotation, while preserving unzoomed left/right swipe navigation on mobile.
+- Document cards in chat, search and Files Vault show the original WhatsApp filename including its extension, separately from the caption. Downloading attachments from the Web UI (`/api/media?download=1`) or multi-select/bulk ZIP serves the original WhatsApp filename (or a clean timestamped fallback) using RFC 5987 UTF-8 `Content-Disposition`, while Google Drive archive filenames remain unchanged. Contact names, filenames, transcripts, search (including Hindi/Devanagari matras), and cursors are UTF-8/grapheme-safe for emojis and non-Latin scripts.
+- **Jump to date**: click the calendar beside chat search, choose **Tools → Jump to date**, or tap a date label between messages. Pick an archived month and a marked day to open its first message in India time. The arrows skip empty months. **First day** and **Latest day** jump to the start of those days. **Latest** at the bottom returns to the newest message. Choosing a day clears in-chat search and filters so you can read across dates. Closing the calendar keeps your place. With a day focused, use the arrow keys, Page Up / Page Down, and Enter.
+- Filtering a chat by month stays strictly locked to that month while paginating older/newer messages, with an active month bar offering previous/next month switching, month `.zip` export, and **Back to Latest**.
+- **Find in conversation** starts at the newest match. **Enter** or ↑ moves older, **Shift+Enter** or ↓ moves newer. Use **Oldest** / **Newest** (Ctrl+End / Ctrl+Home) to jump directly. The counter shows position, total and how many older matches remain. Esc closes search at the current message. Loaded chats can search locally; longer searches keep compact ordered keys and up to eight small context windows in the current tab.
+- **••• → Pin** saves a message or attachment to **Pinned** beside **All** in its chat. Use **View in chat** to see the original conversation or **••• → Unpin** to remove the bookmark. These private archive pins sync across open tabs and are included in SQLite backups. They do not notify WhatsApp contacts or override group retention or permanent deletion.
+- Global results are paged in timestamp order. Open a match to inspect nearby files, then use **Back to search results**. The Files Vault can narrow by sender or filename, chat, date and PDF/Excel/ZIP type.
+- **System & Backup → WhatsApp privacy · On this device** shows account audience information and browser preferences, including when no conversation is open. Preference changes apply across tabs of the same browser and origin.
+- The chat list shows a receipt before the preview when the **latest message is yours**: one grey tick for sent, two grey ticks for delivered, and two blue ticks for read or played. A clock means sending and an exclamation mark means failed. **1+** in a group means at least one participant. Incoming messages and older messages without a recorded status have no icon. Status changes use the existing live connection, including while another chat is open. Viewing the list sends no read receipts.
+- Outgoing delivery, read, and played receipt timestamps (`delivered_at`, `read_at`, `played_at`) are persisted in SQLite (`wa_delivery`, without rewriting transcripts) and shown via tick hover tooltips on desktop as well as tapping ticks or `••• → Info` on mobile and desktop.
+- Forwarding supports single or multi-select items (including forwarding to the currently open chat), and the multi-select bar also offers one-click `.zip` download for selected attachments. Opening a chat on desktop automatically focuses the message composer without opening the mobile keyboard or stealing focus from open modals/search.
+- To forward to a new number, enter a 10-digit Indian mobile number or a number starting with `+` and the country code. Select **Verify & forward to** and press **Forward**. Registration is checked once per batch, before sending. If verification fails, correct the number without reselecting the messages.
+- Renaming an archived contact updates open group sender labels, reply controls, search results and Vault cards across tabs without jumping to the latest message.
+
+The title row shows presence when WhatsApp supplies it, including participant typing/recording and group online counts when reported. **Tools → Show me online in an open chat** is on by default. Only a focused, visible chat holds an online lease; the last view leaving (or its lease expiring) returns the companion to unavailable. Startup and background archiving stay passive. WhatsApp controls who can see whose presence. The Tools panel shows your reported WhatsApp privacy settings without changing them. Typing sharing remains optional; reads only apply to visible incoming messages.
+
+**Tools → Select messages to forward** or **••• → Select multiple** starts a selection. Choose up to 50 text messages and saved attachments from one chat, then choose a recipient once. The server forwards in archive order, one item at a time. The progress dialog reports completed items and stops on an error; check the destination before retrying. Closing the dialog does not cancel a submitted batch.
+
+Returning to a recently viewed chat can show its last reported availability or last-seen time immediately. A small memory-only cache lasts up to one minute; typing and recording are not replayed on return. Inactive chats do not renew subscriptions or hold the companion online.
+
+Outgoing ticks are stored separately from transcripts. A clock means pending, one tick sent, two delivered, colored ticks read; a play mark denotes a reported played voice note. A dash means no receipt was recorded. Group participant receipts indicate *at least one* recipient, not everyone. Use **Forward** under a message to choose a destination and send its text or saved attachment. No delivery history is inferred for legacy messages.
+
+```plaintext
+Google Drive/
+└── WhatsApp-Archive/
+    ├── Chats/
+    │   ├── Rajesh Sharma (+919876543210)/
+    │   │   ├── Transcripts/
+    │   │   │   └── WhatsApp Chat - Rajesh Sharma-2026-11.md
+    │   │   └── Media/
+    │   │       ├── Documents/2026-11/
+    │   │       │   └── 2026-11-07 1430 from Rajesh Sharma - GST Notice - Invoice [3cb84d].pdf
+    │   │       ├── Photos/2026-11/
+    │   │       │   └── 2026-11-07 1432 from Rajesh Sharma - Office entrance [7a192b].jpg
+    │   │       ├── Stickers/2026-11/
+    │   │       │   └── 2026-11-07 1435 from Rajesh Sharma - Sticker [8c3f1e].webp
+    │   │       ├── Voice Notes/2026-11/
+    │   │       │   └── 2026-11-07 1510 from Rajesh Sharma - Voice Note [99df02].ogg
+    │   │       ├── Audio/2026-11/
+    │   │       └── Videos/2026-11/
+    │   │
+    │   └── You (Notes)/
+    │       ├── Transcripts/
+    │       │   └── WhatsApp Chat - You (Notes)-2026-11.md
+    │       └── Media/
+    │
+    ├── Groups/
+    │   └── Project Group/
+    │       ├── Transcripts/
+    │       │   └── WhatsApp Chat - Project Group-2026-11.md
+    │       └── Media/
+    │
+    ├── _System/
+    │   └── Chat_Index.md             <- Master contact & folder table for Gemini search
+    │
+    ├── _System_Backup/
+    │   ├── archive.sqlite            <- Latest live database snapshot (updated every 6h)
+    │   ├── auth_info.tar.gz          <- Latest WhatsApp Signal session archive
+    │   └── archive-YYYY-MM-DD.sqlite <- Rolling 7-day daily database snapshots (auto-pruned)
+    │
+    └── _System_Project/              <- Clean setup repository
+        ├── deploy.sh                 <- One-click installer (--restore or --fresh)
+        ├── server.js                 <- Complete backend & sync engine
+        ├── package.json              <- Dependencies (Baileys v7, better-sqlite3)
+        ├── package-lock.json
+        ├── public/                   <- Zero-build Mobile + Desktop Web UI (index.html, styles.css, app.js)
+        ├── auth_info/                <- Legacy baseline; never substituted for latest backup
+        ├── rclone/rclone.conf        <- Optional private bootstrap config
+        ├── install/                  <- Latest-backup validators
+        ├── tests/                    <- Runtime and installer regression checks
+        ├── services/                 <- Actual systemd units installed by deploy.sh
+        ├── README.md
+        └── AGENT_PROMPT.md
+```
+
+---
+
+## Deploy or migrate to a small VM
+
+Use a systemd **Debian 12 or Ubuntu 22.04/24.04** VM, amd64 (including GCP `e2-micro`) or arm64, with a real **`kamlesh`** login, home directory and sudo. Allow space for a 2 GiB swap file on a 1 GiB VM, the native npm build, and both staged and previous data. A 30 GB boot disk is a practical starting point; check `df -h` first. The VM needs DNS and outbound internet for apt, nodejs.org, downloads.rclone.org, npm, Tailscale, WhatsApp and Drive. On GCP, a VM with no external IP generally needs Cloud NAT or equivalent egress; Tailscale is not a substitute for that. Keep ports 3000 and 8081 closed to the public internet. Cloud networking/costs are separate from the installer.
+
+For a real migration, ensure uploads are drained. Make and verify a final database **and** auth backup and stop the old archiver before starting the same linked device on the new VM. For an exact cutoff, stop the old service at the planned cutover and take both backups from the quiesced data directory. Use SQLite's backup API or `.backup`, not a copy of an active WAL database. `_System_Backup/archive.sqlite` and `_System_Backup/auth_info.tar.gz` are separate files, not a single versioned transaction. A structural check cannot prove they were produced at the same instant. Never run two writers against the same archive root or WhatsApp session.
+
+**Bootstrap as kamlesh** (not `sudo rclone`). A brand-new VM needs a way to access Drive *before* it can download the kit. Configure a writable `gdrive:` manually (`rclone config`, with remote browser authorization if needed), or transfer the kit and its private rclone config over an authorized SSH connection. Do not post credentials in chat.
+
+```bash
+sudo apt-get update && sudo apt-get install -y rclone
+rclone config                         # only if gdrive: is not already configured
+rclone lsf gdrive:WhatsApp-Archive/_System_Project --max-depth 1
+umask 077
+kit=$(mktemp -d "$HOME/wa-project.XXXXXXXX")
+rclone copy gdrive:WhatsApp-Archive/_System_Project "$kit" --exclude '/auth_info/**' --exclude '/rclone/**'
+cd "$kit" && chmod 700 deploy.sh
+
+# Choose ONE:
+sudo ./deploy.sh --restore
+# OR:
+sudo ./deploy.sh --fresh
+```
+
+**Restore** requires both latest files in `gdrive:WhatsApp-Archive/_System_Backup`. It checks their remote MD5 hashes before/after download, verifies gzip/JSON and paired auth keys, and runs SQLite integrity and FTS5/schema checks using the application's own native engine. Missing/invalid files, Drive access problems, and WhatsApp rejecting the restored session are errors; the installer does not switch to fresh mode, baseline auth, or an old local database.
+
+**Fresh** starts unpaired with an empty local database. By default it creates a *new sibling Drive folder* named `gdrive:WhatsApp-Archive-Fresh-<suffix>` so a subsequent scheduled backup cannot overwrite your old archive. Note the printed folder; to restore that deployment later: `sudo WA_ARCHIVE_REMOTE=gdrive:WhatsApp-Archive-Fresh-<suffix> ./deploy.sh --restore` (substitute the actual name). To choose a new named root: `sudo WA_ARCHIVE_REMOTE=gdrive:My-New-Archive ./deploy.sh --fresh`. A nonempty fresh destination is rejected. Both modes require working Drive read/write access.
+
+The installer uses the existing `~kamlesh/.config/rclone/rclone.conf` first; if absent, it can import `rclone/rclone.conf` from a privately transferred kit. It creates a dedicated swap file only when needed and verifies activation. It installs a checksum-pinned Node 22 runtime with matching headers and rclone under `/opt/wa-archiver/runtime/bin`; it does not depend on nvm, a root npm cache, or an SSH key for GitHub. Builds run as kamlesh with `npm ci`, one compile job, the lockfile and postinstall hook. Maintain the pinned tool versions and their SHA-256 values together in `deploy.sh`.
+
+Build, backup validation and a uniquely named Drive write/read/delete probe finish **before** existing application units are stopped. The local installation and **entire** data directory are switched during cutover, including SQLite sidecars, outboxes, cache and transcripts. Existing directories/configuration are retained at the printed `.wa-previous.*` paths. On cutover failure, the installer exits nonzero and attempts to restore the previous local files and service state. Host prerequisites, remote writes and a linked session's state are not rolled back. Review any previous data for unsent media and retain it privately until the new deployment is verified.
+
+Success means both units are active, the loopback rclone HTTP endpoint responds, and `/api/status` reports `open` (restore) or `qr`/`open` (fresh). A QR scan is only expected in fresh mode. Inspect failures with `sudo journalctl -b -u wa-archiver -u wa-rclone-media --no-pager -n 100`; logs can contain a pairing QR, so keep them private. Do not rerun `--fresh` to work around a restore failure.
+
+---
+
+## 📱 Accessing the Archive via Tailscale
+
+Once Tailscale is connected (`sudo tailscale up --ssh`):
+
+The new VM has its **own** tailnet identity. For private HTTPS and desktop notifications, run `sudo tailscale serve --bg http://127.0.0.1:3000` once and bookmark the HTTPS URL it prints. This does not reuse the old VM's hostname automatically.
+
+1. **Find the VM's Tailscale IP**:
+   ```bash
+   tailscale ip -4
+   ```
+2. **Access Web Viewer on Any Device**:
+    Open the private HTTPS address reported by `tailscale serve status` on a device connected to your tailnet.
+
+3. **SSH via Tailscale**:
+   ```bash
+   ssh user@<tailscale-ip>
+   ```
+
+---
+
+## 🛠️ Management & Monitoring Commands
+
+### Service Control
+```bash
+# View Archiver logs
+journalctl -u wa-archiver.service -f
+
+# View Rclone Media Streamer logs
+journalctl -u wa-rclone-media.service -f
+
+# Restart services
+sudo systemctl restart wa-archiver.service
+sudo systemctl restart wa-rclone-media.service
+
+# Check service status & memory
+systemctl status wa-archiver.service
+free -h
+```
+
+### Database Inspection
+Use the service's SQLite engine. Older system `sqlite3` versions may not understand the archive's FTS5 format.
+```bash
+cd /opt/wa-archiver
+runtime/bin/node --input-type=module <<'JS'
+import Database from 'better-sqlite3';
+const db = new Database('/var/lib/wa-archive/db/archive.sqlite', { readonly:true, fileMustExist:true });
+console.log(db.prepare('SELECT (SELECT count(*) FROM chats) AS chats, count(*) AS messages FROM messages').get());
+console.log(db.prepare('SELECT count(*) AS matches FROM messages_fts WHERE messages_fts MATCH ?').get('invoice*'));
+db.close();
+JS
+```

@@ -1,0 +1,418 @@
+"""Optional offline integration rehearsal: python3 tests/faults.py (Node 20 and rclone)."""
+import os,subprocess,tempfile,pathlib
+src=pathlib.Path(__file__).resolve().parents[1]
+with tempfile.TemporaryDirectory() as t:
+    root=pathlib.Path(t)
+    for p in [*src.glob('*.js'),src/'node_modules',src/'public',src/'package.json']:
+        if p.name!='server.js':(root/p.name).symlink_to(p)
+    code=(src/'server.js').read_text().split('const listenHost =')[0]
+    if 'const request=downloadMediaMessage(' not in code or 'app.listen(' in code or code.count('makeWASocket(options)')!=1:
+        raise RuntimeError("Review the fixture seam before running this rehearsal")
+    code=code.replace('const request=downloadMediaMessage(', 'const request=fakeDownload(')
+    code=code.replace('makeWASocket(options)','fakeSocket(options)').replace('await resolveWaVersion()', 'null')
+    code+=r'''
+import assert from 'node:assert/strict';
+import {Readable} from 'node:stream';
+import {EventEmitter} from 'node:events';
+import {createHook} from 'node:async_hooks';
+const periodic=new Set();
+const track=createHook({init(id,type,trigger,resource){
+  if(type==='Timeout'&&resource._repeat)periodic.add(id);
+},destroy(id){periodic.delete(id);}}).enable();
+function fakeSocket(){
+  const ev=new EventEmitter();
+  ev.process=handler=>{ev.dispatch=handler;};
+  return {ev,registerSocketEndHandler(fn){this.end=fn;}};
+}
+const lost={'connection.update':{connection:'close',lastDisconnect:{error:{output:{statusCode:408},data:{code:'ECONNRESET'}}}}};
+for(let i=0;i<8;i++){
+  await startWhatsAppSocket();
+  const old=activeSocket;
+  old.end();
+  await old.ev.dispatch(lost);
+  const timer=reconnectTimer;
+  assert.ok(timer&&lastDisconnectInfo.delayMs<=30000);
+  await old.ev.dispatch(lost);
+  assert.equal(reconnectTimer,timer);
+  assert.equal(consecutiveFailures,i+1);
+  cancelReconnect();
+}
+await new Promise(setImmediate);await new Promise(setImmediate);
+track.disable();
+assert.equal(periodic.size,0);
+socketRecovered();
+assert.equal(consecutiveFailures,0);
+assert.ok(lastDisconnectInfo.recoveredAt);
+reconnectAfter(lost['connection.update'].lastDisconnect.error);
+assert.ok(reconnectTimer);
+reconnectAfter({output:{statusCode:401}});
+assert.equal(reconnectTimer,null);
+assert.equal(waConnectionStatus.state,'logged_out');
+socketRecovered();
+console.log('PASS single reconnect timer, closed cache disposal, recovery reset and logout');
+const png=fs.readFileSync('public/icon-192.png');
+const digest=crypto.createHash('sha256').update(png).digest();
+let corrupt=false,downloads=0,sends=0;
+async function fakeDownload(){
+  downloads++;
+  await new Promise(r=>setTimeout(r,30));
+  return Readable.from([corrupt?Buffer.alloc(32):png]);
+}
+const jid='12025550100@s.whatsapp.net',phone='+12025550100',old='Chats/'+phone;
+const sock={user:{id:'12025550120@s.whatsapp.net',name:'Test'},
+  sendMessage:async(j,p,o)=>{sends++;return {key:{remoteJid:j,fromMe:true,id:o.messageId},message:{conversation:'Local mock'},messageTimestamp:now};}};
+activeSocket=sock;
+const now=Math.floor(Date.now()/1000);
+const insert=(id,name,folder,group=0)=>db.prepare('INSERT INTO chats(chat_id,display_name,phone_number,folder_rel_path,is_group) VALUES(?,?,?,?,?)').run(id,name,jidToPhone(id),folder,group);
+const incoming=(id,j=jid,who='Fixture',content={imageMessage:{mimetype:'image/png',mediaKey:Buffer.alloc(32),fileSha256:digest,fileLength:png.length}})=>({key:{remoteJid:j,id,fromMe:false,...(j.endsWith('@g.us')?{participant:jid}:{})},pushName:who,messageTimestamp:now,message:content});
+const row=(id,j=jid)=>stmtGetExistingMsg.get(j,id);
+const idle=async()=>{while(activeDownloads||scheduled.size||mediaCopyRunning)await new Promise(r=>setTimeout(r,40));await reconcileChain;};
+const check=(m,remote=true)=>{
+  assert.equal(m.media_status,'saved');
+  assert.ok(m.media_rel_path.startsWith(stmtGetChat.get(m.chat_id).folder_rel_path+'/Media/'));
+  for(const root of remote?[MEDIA_OUTBOX_DIR,RCLONE_REMOTE]:[MEDIA_OUTBOX_DIR])assert.ok(fs.readFileSync(path.join(root,m.media_rel_path)).equals(png));
+};
+insert(jid,phone,old);
+await Promise.all(['A123456','B123456','A123456'].map(id=>processIncomingMessage(sock,incoming(id))));
+await idle();
+assert.equal(downloads,2);
+assert.notEqual(stmtGetChat.get(jid).folder_rel_path,old);
+check(row('A123456'));check(row('B123456'));
+await previewWork;
+const cacheKey=photoKey(jid,'A123456');
+if(await getPhotoCodec()){
+  assert.ok(photoBytes.get(cacheKey)?.preview);
+  assert.equal(photoBytes.get(cacheKey).bytes,null);
+}
+forgetPhotoBytes(jid);
+const capture=(size=png.length)=>{
+  const s=new EventEmitter();
+  capturePhoto(s,size,jid,'A123456',digest.toString('base64'));
+  return s;
+};
+const a=capture(1048576),b=capture(1048576),extra=capture();
+assert.equal(photoInFlight,2097152);
+extra.complete=true;extra.emit('data',png);extra.emit('end');
+assert.ok(!photoBytes.has(cacheKey));
+a.emit('close');b.emit('error',Error('interrupted'));
+assert.equal(photoInFlight,0);
+for(const data of [png.subarray(0,-1),Buffer.alloc(png.length),Buffer.concat([png,png])]){
+  const s=capture();s.complete=true;s.emit('data',data);s.emit('end');
+  assert.ok(!photoBytes.has(cacheKey));
+  assert.equal(photoInFlight,0);
+}
+const good=capture();good.complete=true;
+good.emit('data',png.subarray(0,6));good.emit('data',png.subarray(6));good.emit('end');
+assert.ok(photoBytes.get(cacheKey).bytes.equals(png));
+assert.equal(photoMemory,png.length);assert.equal(photoInFlight,0);
+forgetPhotoBytes(jid);assert.equal(photoMemory,0);
+console.log('PASS preview-only arrivals, bounded photo streams, integrity and interrupted stream release');
+assert.notEqual(row('A123456').file_name,row('B123456').file_name);
+console.log('PASS simultaneous incoming files, duplicate history, phone upgrade, copy verification');
+const rename=async name=>{
+  db.prepare('INSERT OR REPLACE INTO archive_names VALUES(?,?)').run(jid,name);
+  return runReconcileTask(()=>applyChatUpgradeInternal(sock,jid,null,null,true),true);
+};
+for(const name of ['Beta','ગુજરાતી नाम 😀','Beta','Fixture','fixture','Fixture']){
+  const moving=rename(name);
+  await processIncomingMessage(sock,incoming('during'+name,jid,'Stale',{conversation:'हिंदी'}));
+  await moving;await idle();
+  check(row('A123456'));check(row('B123456'));
+  assert.ok(row('A123456').file_name.includes(name));
+  assert.equal(storage.has(jid),false);
+}
+console.log('PASS A-B-C-B-A, case change with delayed events, Unicode, local and remote paths');
+corrupt=true;
+await processIncomingMessage(sock,incoming('failed'));
+await idle();assert.equal(row('failed').media_status,'failed');
+await retryFailedMediaDownloads(sock);assert.equal(downloads,3);
+corrupt=false;
+db.prepare("UPDATE messages SET media_status='pending',retry_after=0 WHERE msg_id='failed'").run();
+await retryFailedMediaDownloads(sock);await idle();check(row('failed'));
+console.log('PASS checksum rejection, backoff, abandoned pending recovery');
+const k='f'.repeat(32);
+const send=()=>operations.run({key:k},()=>ownSend(sock,jid,{text:'mock'},{},()=>{throw Error('disk');}));
+const accepted=await send();
+assert.equal(accepted.ok,true);assert.equal(sends,1);
+await assert.rejects(send(),/already submitted/);assert.equal(sends,1);
+const bad={...sock,sendMessage:async()=>{sends++;throw Error('timeout');}};
+const fail=()=>operations.run({key:'b'.repeat(32)},()=>ownSend(bad,jid,{}, {},()=>{}));
+await assert.rejects(fail(),/uncertain/);await assert.rejects(fail(),/already submitted/);assert.equal(sends,2);
+console.log('PASS accepted archive failure, duplicate token, uncertain send never repeated');
+const group='12025550101@g.us';
+insert(group,'Team','Groups/Team',1);
+await processIncomingMessage(sock,incoming('groupmsg',group));
+await idle();check(row('groupmsg',group));
+await runReconcileTask(()=>applyChatUpgradeInternal(sock,group,'Team2'),true);
+await runReconcileTask(()=>renameGroupSenderMediaFiles(jid,'New Name'),true);
+check(row('groupmsg',group));assert.match(row('groupmsg',group).file_name,/New Name in Team2/);
+const collision=computeFolderDetails(sock,'22025550101@g.us','Team2');
+assert.notEqual(collision.folderRelPath,stmtGetChat.get(group).folder_rel_path);
+console.log('PASS group, duplicate group name and group participant rename');
+const lid='777888999@lid',other='12025550123@s.whatsapp.net';
+insert(lid,'Old','Chats/Old');
+await processIncomingMessage(sock,incoming('lid1',lid,'Old',{conversation:'LID text'}));
+await processIncomingMessage(sock,incoming('lid2',lid,'Old'));
+await idle();
+db.prepare('UPDATE messages SET message_pinned=1 WHERE chat_id=?').run(lid);
+await mergeLidChatIntoPnChat(sock,lid,other);
+assert.ok(row('lid1',other));assert.equal(stmtGetChat.get(lid),undefined);check(row('lid2',other));
+assert.equal(db.prepare('SELECT count(*) FROM messages WHERE chat_id=? AND message_pinned=1').pluck().get(other),2);
+console.log('PASS LID merge');
+await idle();clearTimeout(quickTranscriptTimer);
+const mk=fs.mkdirSync;
+fs.mkdirSync=()=>{throw Object.assign(Error(),{code:'ENOSPC'});};
+dirtyTranscripts.add(`${jid}|||${row('failed').year_month}`);
+flushDirtyTranscriptsToDisk(sock);
+assert.ok(dirtyTranscripts.size>0);fs.mkdirSync=mk;
+await triggerTranscriptCopy(sock);
+assert.equal(dirtyTranscripts.size,0);assert.equal(changedTranscriptFiles.size,0);
+assert.ok(health('transcripts').ok);
+assert.equal(await backupSqliteDatabaseToDrive(),false);
+assert.equal(health('backup').database,'verified');assert.equal(health('backup').session,'failed');
+const stub={private:Buffer.alloc(32),public:Buffer.alloc(32)};
+fs.writeFileSync(path.join(AUTH_DIR,'creds.json'),JSON.stringify({me:{id:'fixture'},registrationId:1,noiseKey:stub,signedIdentityKey:stub,signedPreKey:{keyPair:stub}},BufferJSON.replacer));
+assert.equal(await backupSqliteDatabaseToDrive(),true);
+assert.equal(health('backup').session,'verified');
+console.log('PASS disk error retry, transcript verification, partial vs complete backup');
+const server=app.listen(0,'127.0.0.1');await once(server,'listening');
+const url='http://127.0.0.1:'+server.address().port;
+const stable=url+'/api/media?'+new URLSearchParams({chat:jid,mid:'A123456'});
+const moving=rename('Fixture Test');
+await new Promise(r=>setImmediate(r));
+const opened=await fetch(stable);
+assert.equal(opened.status,200);assert.ok(Buffer.from(await opened.arrayBuffer()).equals(png));
+await Promise.all([processIncomingMessage(sock,incoming('duringphoto')),moving]);
+await idle();check(row('duringphoto'));
+assert.ok(Buffer.from(await (await fetch(stable)).arrayBuffer()).equals(png));
+console.log('PASS stable preview during and after rename, simultaneous media arrival');
+const p=url+'/api/media?'+new URLSearchParams({path:row('A123456').media_rel_path});
+const r=await fetch(p,{headers:{range:'bytes=0-5'}});assert.equal(r.status,206);assert.equal((await r.arrayBuffer()).byteLength,6);
+assert.equal((await fetch(p,{headers:{Origin:'https://other.invalid'}})).status,403);
+assert.equal((await fetch(url+'/api/media?path=Chats/x/Media/../../db')).status,400);
+const zip=await fetch(url+'/api/bulk-media-zip?'+new URLSearchParams({chat_id:jid}));
+assert.equal(zip.status,200);const bytes=Buffer.from(await zip.arrayBuffer());assert.equal(bytes.readUInt32LE(bytes.length-22),0x06054b50);
+assert.equal(db.pragma('integrity_check',{simple:true}),'ok');
+const lock=new Database(DB_PATH);
+lock.exec('BEGIN IMMEDIATE');db.pragma('busy_timeout=10');
+try{assert.throws(()=>dirtyTranscripts.add('locked'),{code:'SQLITE_BUSY'});}
+finally{lock.exec('ROLLBACK');lock.close();db.pragma('busy_timeout=5000');}
+const c=stmtGetChat.get(jid);
+db.transaction(()=>{
+  storage.folder(jid,c.folder_rel_path,c.folder_rel_path,c.display_name,c.display_name,null);
+  assert.throws(()=>erasure.remove(jid,c.display_name,c.incarnation),/moving/);
+})();
+assert.ok(row('A123456'));
+console.log('PASS lock contention, deletion fence during migration');
+console.log('PASS range stream, cross-site denial, traversal denial, ZIP termination, SQLite');
+// An outer dual-upload key takes precedence over nearby lookalikes. Use the
+// fake downloader and the real Baileys envelope/JSON conversion.
+const clip=(role)=>({videoMessage:{contextInfo:{pairedMediaType:role},mimetype:'video/mp4',
+  seconds:16,width:720,height:1280,mediaKey:Buffer.alloc(32),fileSha256:digest,fileLength:png.length}});
+for(const id of ['base-a','base-b'])await processIncomingMessage(sock,incoming(id,jid,'Fixture Test',proto.Message.fromObject(clip(1))));
+const envelope=proto.Message.fromObject({associatedChildMessage:{message:clip(2)},
+  messageContextInfo:{messageAssociation:{associationType:5,parentMessageKey:{id:'base-a',remoteJid:jid}}}});
+await processIncomingMessage(sock,incoming('hd',jid,'Fixture Test',envelope));
+await idle();
+const videoParams=new URLSearchParams({chat_id:jid,category:'Videos'});
+for(const route of ['messages','search','recent-media','message-delta']){
+  const delta=route==='message-delta';
+  const response=await fetch(`${url}/api/${route}?${videoParams}`,delta?{method:'POST',
+    headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:jid,ids:['hd']})}:{});
+  assert.equal(response.status,200);
+  const rows=await response.json();
+  assert.equal(rows.length,delta?1:3);
+  assert.deepEqual(rows.find(m=>m.msg_id==='hd').video_pair,{parent:'base-a',hevc:false,ready:true});
+  assert.ok(rows.every(m=>!m.raw_message && !m.sender_jid));
+}
+console.log('PASS dual-upload envelope, distinct videos, timeline, delta, search and vault');
+const pinVideo=(id,pinned)=>fetch(`${url}/api/message-pin`,{method:'POST',
+  headers:{'Content-Type':'application/json','X-Archive-Action':'message-pin'},
+  body:JSON.stringify({chat_id:jid,incarnation:stmtGetChat.get(jid).incarnation,msg_id:id,hd:'hd',pinned})});
+const pinnedVideos=async()=>await (await fetch(`${url}/api/messages?chat_id=${encodeURIComponent(jid)}&category=Pinned`)).json();
+assert.equal((await pinVideo('base-b',true)).status,409);
+assert.equal((await pinVideo('base-a',true)).status,200);
+const saved=await pinnedVideos();
+assert.deepEqual(saved.map(m=>m.msg_id),['base-a','hd']);
+assert.equal(saved[1].video_pair.parent,'base-a');
+assert.equal((await pinVideo('base-a',false)).status,200);
+assert.deepEqual(await pinnedVideos(),[]);
+console.log('PASS message pins survive chat merge and keep validated dual-upload videos together');
+// Hold the Drive worker still. A saved name must be immediately visible,
+// even when another folder operation for this very chat needs to finish first.
+await idle();
+const prior=stmtGetChat.get(jid),requested='Fixture archive alias';
+const requestRename=(name,incarnation=prior.incarnation)=>fetch(url+'/api/chat-preference',{
+  method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':'chat'},
+  body:JSON.stringify({action:'rename',name,chat_id:jid,incarnation}),signal:AbortSignal.timeout(3000)});
+assert.equal((await requestRename(requested,'stale')).status,409);
+assert.equal((await requestRename('../unsafe')).status,400);
+assert.equal(stmtGetChat.get(jid).display_name,prior.display_name);
+storage.folder(jid,prior.folder_rel_path,prior.folder_rel_path,prior.display_name,prior.display_name,null);
+let resume;
+const blocked=new Promise(r=>{resume=r;});
+runReconcileTask(()=>blocked);
+const savedName=await (await requestRename(requested)).json();
+assert.ok(savedName.ok&&savedName.pending);
+assert.equal(savedName.row.display_name,requested);
+assert.equal(stmtGetChat.get(jid).folder_rel_path,prior.folder_rel_path);
+assert.equal(pendingRename.get(jid).old_name,prior.display_name);
+assert.equal(db.prepare('SELECT count(*) n FROM messages_fts WHERE chat_id=? AND chat_name IS NOT ?').get(jid,requested).n,0);
+assert.equal((await requestRename(requested)).status,200);
+assert.equal((await requestRename('Another name')).status,409);
+const details=async()=> (await (await fetch(url+'/api/chat-details?chat_id='+encodeURIComponent(jid))).json()).chat;
+assert.ok((await details()).rename_pending);
+resume();await idle();
+assert.ok(!(await details()).rename_pending);
+assert.equal(stmtGetChat.get(jid).display_name,requested);
+assert.ok(row('A123456').file_name.includes(requested));
+check(row('A123456'));
+assert.equal(storage.has(jid),false);
+assert.equal((await (await requestRename(requested)).json()).pending,false);
+console.log('PASS instant archive rename, stale request, queued folder, retry, FTS, attachment and Drive sync');
+// Exercise the real archive/unarchive and global query paths on the offline
+// fixture. Both rows have a saved file; neither may disappear from search.
+const getRows=async route=>{
+  const response=await fetch(url+'/api/'+route);
+  assert.equal(response.status,200);
+  return response.json();
+};
+async function quiet(chat_id,flag){
+  const response=await fetch(url+'/api/chat-lifecycle',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Archive-Action':'lifecycle'},
+    body:JSON.stringify({chat_id,incarnation:stmtGetChat.get(chat_id).incarnation,action:flag?'archive':'unarchive'})});
+  assert.equal(response.status,200);
+  assert.equal(!!(await response.json()).chat.archived_at,flag);
+}
+async function checkSections(directQuiet,groupQuiet){
+  for(const [section,id,isGroup,hidden] of [['chats',jid,0,directQuiet],['groups',group,1,groupQuiet]]){
+    for(const filter of ['all','media','archived']){
+      const rows=await getRows(`chats?section=${section}&filter=${filter}`);
+      assert(rows.every(c=>c.is_group===isGroup&&!!c.archived_at===(filter==='archived')));
+      assert.equal(rows.some(c=>c.chat_id===id),hidden===(filter==='archived'));
+    }
+  }
+}
+await quiet(group,true);
+await checkSections(false,true);
+await quiet(jid,true);
+await checkSections(true,true);
+for(const route of ['search?category=SavedFiles','recent-media?status=saved','chat-options?q=']){
+  const rows=await getRows(route);
+  assert(rows.some(r=>r.chat_id===jid)&&rows.some(r=>r.chat_id===group));
+}
+await quiet(group,false);
+await checkSections(true,false);
+await quiet(jid,false);
+await checkSections(false,false);
+console.log('PASS independent Chats and Groups archives, shared search, Files Vault and pickers');
+// Use an isolated event-stream client without opening a conversation, enabling
+// presence or sending a read. Exercise the actual socket -> inbox -> HTTP path.
+const outKey={remoteJid:jid,id:'sidebar-sent',fromMe:true};
+db.prepare(`INSERT INTO messages(chat_id,msg_id,from_me,timestamp,year_month,text_content)
+  VALUES(?,?,1,?,?,'Receipt fixture')`).run(jid,outKey.id,now+60,getISTDateParts(now+60).yearMonth);
+db.prepare(`UPDATE chats SET last_message_ts=?,last_message_preview='Receipt fixture' WHERE chat_id=?`).run(now+60,jid);
+const sidebarRow=async()=> (await (await fetch(url+'/api/chats?chat_id='+encodeURIComponent(jid))).json())[0];
+const firstTick=await sidebarRow();
+assert.equal(firstTick.last_status,null);
+assert.ok(firstTick.last_out);
+const stream=await fetch(url+'/api/events',{signal:AbortSignal.timeout(5000)});
+const reader=stream.body.pipeThrough(new TextDecoderStream()).getReader();
+let frames='';
+async function eventOf(type){
+  for(;;){
+    while(frames.includes('\n\n')){
+      const end=frames.indexOf('\n\n'),event=JSON.parse(frames.slice(6,end));
+      frames=frames.slice(end+2);
+      if(event.type===type)return event;
+    }
+    const chunk=await reader.read();assert.ok(!chunk.done);frames+=chunk.value;
+  }
+}
+await eventOf('wa_session');
+await startWhatsAppSocket();
+await activeSocket.ev.dispatch({'messages.update':[{key:outKey,update:{status:2}}]});
+const sentTick=await eventOf('inbox_receipt');
+assert.deepEqual(sentTick,{type:'inbox_receipt',chat_id:jid,incarnation:firstTick.incarnation,last_out:firstTick.last_out,last_status:2});
+await activeSocket.ev.dispatch({'message-receipt.update':[{key:outKey,receipt:{userJid:jid,receiptTimestamp:now,readTimestamp:now+1}}]});
+assert.deepEqual(await eventOf('inbox_receipt'),{...sentTick,last_status:4});
+assert.equal((await sidebarRow()).last_status,4);
+assert.equal(live.diagnostics().activeViews,0);
+await reader.cancel();
+activeSocket.end();
+console.log('PASS latest outgoing sent/read ticks over SSE without opening a chat');
+// This entire server has fake WhatsApp, a private SQLite fixture and a
+// temporary local rclone backend. Hold the real reconciliation queue closed.
+await idle();
+const removedGroup=stmtGetChat.get(group),beforeErase=inbox.stats();
+const folder=removedGroup.folder_rel_path;
+const photo=db.prepare("SELECT msg_id,media_rel_path FROM messages WHERE chat_id=? AND media_status='saved' AND media_rel_path IS NOT NULL LIMIT 1").get(group);
+assert(photo);
+const permanent=(change={})=>fetch(url+'/api/chat-lifecycle',{method:'POST',
+  headers:{'Content-Type':'application/json','X-Archive-Action':'lifecycle'},
+  body:JSON.stringify({action:'delete',chat_id:group,incarnation:removedGroup.incarnation,
+    confirm:removedGroup.display_name,...change}),signal:AbortSignal.timeout(3000)});
+let unblock;
+const heldQueue=new Promise(r=>{unblock=r;});
+runReconcileTask(()=>heldQueue);
+assert.equal((await permanent({incarnation:'stale'})).status,409);
+assert.equal((await permanent({confirm:'mismatch'})).status,409);
+outboundRequests++;
+try{assert.equal((await permanent()).status,409);}finally{outboundRequests--;}
+assert(stmtGetChat.get(group));
+const ack=await permanent();
+assert.equal(ack.status,202);
+const result=await ack.json();
+assert(result.cleanup&&result.pending);
+const duringDeletion=backupSqliteDatabaseToDrive();
+assert.equal(result.stats.totalMessages,beforeErase.totalMessages-removedGroup.msg_count);
+assert.equal(result.stats.totalGroups,beforeErase.totalGroups-1);
+assert.equal((await permanent()).status,409);
+assert.equal(inbox.one(group),undefined);
+assert(inbox.one(jid));
+assert(!row(photo.msg_id,group));
+assert.equal((await fetch(`${url}/api/media?`+new URLSearchParams({path:photo.media_rel_path}))).status,400);
+for(const route of ['chats?section=groups','search?category=SavedFiles','recent-media?status=saved','chat-options?q=']){
+  const rows=await getRows(route);assert(!rows.some(r=>r.chat_id===group));
+}
+assert.equal((await getRows('inbox-cleanup')).length,1);
+assert(fs.existsSync(path.join(RCLONE_REMOTE,photo.media_rel_path)));
+assert(erasure.reserved(folder));
+assert(erasure.replay(group,photo.msg_id,now+20,false));
+assert(erasure.replay(group,'unseen-history',now-100,true));
+const freshFolder=erasure.folder(group,folder);
+assert.notEqual(freshFolder,folder);
+insert(group,'New group',freshFolder,1);
+db.prepare(`INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content)
+  VALUES(?,'new-id','2026-12',?,'new-incarnation')`).run(group,now+100);
+db.prepare(`INSERT INTO messages_fts(chat_id,msg_id,text_content) VALUES(?,'new-id','new-incarnation')`).run(group);
+assert.equal((await permanent()).status,409);
+console.log('PASS permanent deletion while reconciliation blocked, visibility, replay, confirmation, busy send and new generation');
+assert.equal(await duringDeletion,true);
+const restored=new Database(path.join(RCLONE_REMOTE,'_System_Backup','archive.sqlite'),{readonly:true,fileMustExist:true});
+try{
+  assert.equal(restored.prepare("SELECT count(*) FROM messages WHERE typeof(chat_id)='blob'").pluck().get(),0);
+  assert.equal(restored.prepare("SELECT count(*) FROM messages_fts WHERE chat_id=? AND msg_id=?").pluck().get(group,photo.msg_id),0);
+  assert.equal(restored.prepare('SELECT count(*) FROM inbox_deletions').pluck().get(),1);
+}finally{restored.close();}
+unblock();
+const deadline=Date.now()+25000;
+while(erasure.pending()&&Date.now()<deadline){
+  assert(!erasure.status().some(j=>j.attempts));
+  await new Promise(r=>setTimeout(r,50));
+}
+assert.equal(erasure.pending(),0);
+assert(!erasure.reserved(folder));
+assert(!fs.existsSync(path.join(RCLONE_REMOTE,folder)));
+assert(!fs.existsSync(path.join(MEDIA_OUTBOX_DIR,folder)));
+assert(row('new-id',group));
+assert.equal(inbox.one(group).msg_count,1);
+assert.equal(inbox.stats().totalMessages,db.prepare('SELECT count(*) FROM messages').pluck().get());
+assert.equal(db.prepare('SELECT count(*) FROM messages_fts WHERE chat_id=?').pluck().get(group),1);
+assert.equal(db.pragma('integrity_check',{simple:true}),'ok');
+console.log('PASS local rclone cleanup, index refresh, retained private files, totals and reincarnation');
+process.exit(0);
+'''
+    (root/'server.js').write_text(code)
+    env={**os.environ,'WA_SKIP_SOCKET':'1','DATA_DIR':t+'/data','RCLONE_CONFIG':'/dev/null','RCLONE_REMOTE':t+'/drive','RCLONE_SERVE_URL':'http://127.0.0.1:1','PORT':'0'}
+    subprocess.run(['node','--max-old-space-size=256','server.js'],cwd=root,env=env,check=True,timeout=180)

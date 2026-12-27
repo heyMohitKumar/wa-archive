@@ -1,0 +1,12 @@
+node_modules/
+auth_info/
+creds.json
+rclone/
+rclone.conf
+.env*
+*.sqlite*
+*.tar.gz
+media_outbox/
+media_tmp/
+transcripts/
+db_backup/

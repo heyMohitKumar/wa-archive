@@ -1,0 +1,23 @@
+[Unit]
+Description=Rclone Read-Only HTTP Media Server for WhatsApp Archive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kamlesh
+UMask=0077
+EnvironmentFile=/etc/wa-archiver.env
+WorkingDirectory=/var/lib/wa-archive
+ExecStart=/opt/wa-archiver/runtime/bin/rclone serve http ${RCLONE_REMOTE} \
+  --addr 127.0.0.1:8081 \
+  --read-only \
+  --buffer-size 4M \
+  --dir-cache-time 5m \
+  --poll-interval 30s \
+  --vfs-cache-mode minimal
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

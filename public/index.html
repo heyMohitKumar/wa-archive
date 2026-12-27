@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#0c1116" id="meta-theme-color" />
+  <title>WhatsApp Archive Vault</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2325D366'/%3E%3Cpath fill='%23fff' d='M16.05 6.5c-5.22 0-9.46 4.22-9.46 9.42 0 1.66.44 3.28 1.27 4.71L6.5 25.5l5.01-1.31a9.47 9.47 0 0 0 4.54 1.16h.01c5.21 0 9.45-4.22 9.45-9.42 0-2.52-.98-4.88-2.77-6.66A9.4 9.4 0 0 0 16.05 6.5zm5.52 13.4c-.23.66-1.36 1.26-1.88 1.33-.48.07-1.08.1-1.74-.11-.4-.13-.92-.3-1.58-.58-2.79-1.2-4.61-4.01-4.75-4.2-.14-.19-1.13-1.5-1.13-2.86 0-1.36.71-2.03.97-2.31.25-.28.56-.35.74-.35.19 0 .37 0 .53.01.17.01.4-.07.63.48.23.56.79 1.92.86 2.06.07.14.12.3.02.49-.09.19-.14.3-.28.46-.14.16-.29.36-.42.49-.14.14-.28.29-.12.57.16.28.72 1.18 1.54 1.91 1.06.94 1.95 1.23 2.23 1.37.28.14.44.12.6-.07.16-.19.7-.82.88-1.1.19-.28.37-.23.63-.14.25.09 1.62.76 1.9.9.28.14.46.21.53.33.07.11.07.66-.16 1.32z'/%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell" data-mobile-pane="sidebar" data-section="chats">
+    <nav class="archive-nav" id="archive-nav" aria-label="Archive sections">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="23" height="23"><use href="#archive-logo" /></svg>
+      </span>
+      <button type="button" class="nav-item" data-section="chats" id="tab-mode-chats" aria-current="page" aria-controls="sidebar" title="Chats">
+        <span class="nav-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M5.5 3.5H15a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H8l-5.5 4v-13a3 3 0 0 1 3-3Z"/><path d="M21.5 9v12l-4.5-3h-5"/><path d="M7 8h7M7 11h4"/></svg>
+        </span>
+        Chats
+      </button>
+      <button type="button" class="nav-item" data-section="groups" id="tab-mode-groups" aria-controls="sidebar" title="Groups">
+        <span class="nav-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" id="group-glyph"><circle cx="9" cy="8" r="3.75"/><path d="M2 20v-1.5c0-2.6 2.9-4.5 7-4.5s7 1.9 7 4.5V20M16 4.5a3.6 3.6 0 0 1 0 7M18 14.5c2.4.7 4 2.1 4 4V20"/></svg>
+        </span>
+        Groups
+      </button>
+      <button type="button" class="nav-item" data-section="vault" id="tab-mode-vault" aria-controls="vault-stage" title="Files Vault">
+        <span class="nav-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l2.5 2.5H20a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/><path d="M2 10h20"/></svg>
+        </span>
+        Files Vault
+      </button>
+      <button type="button" class="nav-item" id="btn-system-status" aria-haspopup="dialog" aria-controls="status-modal" title="System &amp; Backup">
+        <span class="nav-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M6 19.5a4.75 4.75 0 0 1-.9-9.4 7 7 0 0 1 13.6-1.4A5.5 5.5 0 0 1 17 19.5Z"/>
+            <path id="backup-symbol" d="M12 14h.01"/>
+          </svg>
+          <span class="status-dot" id="conn-dot"></span>
+        </span>
+        <span>System <span class="backup-label">&amp; Backup</span></span>
+      </button>
+    </nav>
+    <!-- LEFT SIDEBAR -->
+    <aside class="sidebar" id="sidebar" aria-label="Conversations">
+      <header class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand-identity">
+            <span class="brand-mark" aria-hidden="true">
+              <svg id="archive-logo" viewBox="0 0 32 32" width="22" height="22" fill="currentColor">
+                <path d="M16.05 4.2c-6.5 0-11.78 5.26-11.78 11.74 0 2.07.54 4.08 1.58 5.87L4.16 27.8l6.24-1.63a11.8 11.8 0 0 0 5.65 1.44h.01c6.49 0 11.77-5.26 11.77-11.74 0-3.14-1.22-6.08-3.45-8.3A11.7 11.7 0 0 0 16.05 4.2zm6.88 16.7c-.29.82-1.7 1.57-2.34 1.66-.6.09-1.35.12-2.17-.14-.5-.16-1.15-.37-1.97-.72-3.48-1.5-5.74-5-5.92-5.23-.17-.23-1.41-1.87-1.41-3.56 0-1.7.89-2.53 1.2-2.88.32-.35.7-.43.93-.43.23 0 .46 0 .66.01.21.01.5-.08.78.6.29.7.99 2.39 1.07 2.57.09.17.15.38.03.61-.12.23-.17.38-.35.58-.17.2-.36.45-.52.61-.17.17-.35.36-.15.71.2.35.9 1.47 1.92 2.38 1.32 1.17 2.43 1.53 2.78 1.71.35.17.55.15.75-.09.2-.23.87-1.02 1.1-1.37.23-.35.46-.29.78-.17.32.12 2.02.95 2.37 1.12.35.17.58.26.66.41.09.14.09.82-.2 1.64z"/>
+              </svg>
+            </span>
+            <h1 class="brand-title" id="list-title">Chats</h1>
+          </div>
+
+          <div class="header-actions">
+            <button type="button" class="icon-btn compose-new-btn" id="btn-new-message" title="Start message to a new phone number" aria-label="New message">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+              </svg>
+            </button>
+            <button type="button" class="icon-btn" id="btn-theme-toggle" title="Switch light / dark theme" aria-label="Switch theme">
+              <svg id="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+              </svg>
+              <svg id="icon-moon" class="hidden" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+              </svg>
+            </button>
+          </div>
+          <div class="brand-subtitle" id="sidebar-stats-line">Loading archive...</div>
+        </div>
+
+        <!-- QR / Alert Banner when disconnected or QR required -->
+        <div id="sidebar-alert-slot"></div>
+
+        <!-- Global Search Input + Filter Toggle -->
+        <div class="search-row">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+            <input
+              type="search"
+              id="global-search-input"
+              placeholder="Search entire archive"
+              aria-label="Search messages, files, names or numbers"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" id="btn-clear-global-search" class="clear-input-btn hidden" aria-label="Clear search">✕</button>
+            <kbd class="kbd-hint" id="search-kbd-hint">/</kbd>
+          </div>
+          <button type="button" class="icon-btn filter-toggle-btn" id="btn-toggle-search-filters" title="Advanced search filters (date, chat, sender)" aria-label="Search filters">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+            </svg>
+            <span class="filter-dot hidden" id="search-filter-dot"></span>
+          </button>
+        </div>
+
+        <!-- Collapsible Search Filters Panel (works on both Mobile & Desktop) -->
+        <div class="adv-search-panel hidden" id="adv-search-panel">
+          <div class="adv-grid">
+            <label class="adv-field">
+              <span>Chat / Group</span>
+              <select id="search-chat-scope" class="compact-input">
+                <option value="">All Chats &amp; Groups</option>
+              </select>
+              <input id="scope-lookup" class="compact-input" type="search" placeholder="Find any chat…" aria-label="Find chat for search scope">
+            </label>
+            <label class="adv-field">
+              <span>Sender</span>
+              <select id="search-direction" class="compact-input">
+                <option value="all">Anyone</option>
+                <option value="in">Received</option>
+                <option value="out">Sent by Me</option>
+              </select>
+            </label>
+            <label class="adv-field">
+              <span>From Date</span>
+              <input type="date" id="search-from-date" class="compact-input" />
+            </label>
+            <label class="adv-field">
+              <span>To Date</span>
+              <input type="date" id="search-to-date" class="compact-input" />
+            </label>
+          </div>
+          <div class="adv-actions-row">
+            <div class="adv-presets">
+              <button type="button" class="chip" data-search-preset="7d">Last 7d</button>
+              <button type="button" class="chip" data-search-preset="30d">30d</button>
+              <button type="button" class="chip" data-search-preset="90d">90d</button>
+              <button type="button" class="chip" data-search-preset="month">This Month</button>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select id="search-sort" class="compact-input" title="Sort order">
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+              </select>
+              <button type="button" class="btn-ghost btn-sm" id="btn-reset-search-filters">Reset</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chat Type Filter Chips -->
+        <div class="chat-filter-bar" id="chat-filter-bar" role="group" aria-label="Filter chats">
+          <button type="button" class="chip active" data-chat-filter="all">All</button>
+          <button type="button" class="chip" data-chat-filter="unread">Unread</button>
+          <button type="button" class="chip" data-chat-filter="archived">Archived</button>
+          <button type="button" class="chip" data-chat-filter="media" hidden>With Files</button>
+          <select class="chip" id="more-chat-filters" aria-label="More chat filters">
+            <option value="" disabled>More filters</option>
+            <option value="contacts">Contacts</option>
+            <option value="media">With Files</option>
+            <option value="lid">Unsaved ID</option>
+          </select>
+        </div>
+      </header>
+
+      <!-- Chat List / Mobile Search List -->
+      <div class="chat-list" id="chat-list" role="list"></div>
+      <nav id="inbox-pages" aria-label="Conversation pages"><button class="btn-ghost btn-sm" id="inbox-previous" disabled>Previous</button><span id="inbox-page">Page 1</span><button class="btn-ghost btn-sm" id="inbox-next" disabled>Next</button></nav>
+    </aside>
+
+    <!-- MAIN STAGE -->
+    <main class="main-stage" id="main-stage">
+      <!-- 1. Empty Welcome State (Desktop initial) -->
+      <section class="empty-stage" id="empty-stage">
+        <div class="empty-card">
+          <div class="empty-glyph">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+            </svg>
+          </div>
+          <h2>Select a conversation</h2>
+          <p>Choose a chat or group, or search the archive for a message, photo or document.</p>
+          <div class="empty-quick-actions">
+            <button type="button" class="btn-secondary" id="btn-empty-new-msg">New Message</button>
+            <button type="button" class="btn-ghost" id="btn-empty-open-vault">Browse Files Vault</button>
+            <button type="button" class="btn-ghost" id="btn-empty-open-status">System &amp; Backup</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Global Search Results Stage -->
+      <section class="stage-panel hidden" id="search-stage">
+        <header class="stage-header">
+          <div class="stage-header-left">
+            <button type="button" class="icon-btn mobile-only" id="btn-search-back" aria-label="Back to chats">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+            <div>
+              <h2 class="stage-title" id="search-stage-title">Search Results</h2>
+              <div class="stage-subtitle" id="search-stage-subtitle">Full-text archive index</div>
+            </div>
+          </div>
+          <button type="button" class="btn-ghost btn-sm" id="btn-close-search">Close</button>
+        </header>
+
+        <div class="filter-strip" id="search-category-strip">
+          <button type="button" class="chip active" data-search-cat="All">All matches</button>
+          <button type="button" class="chip" data-search-cat="SavedFiles">Saved files</button>
+          <button type="button" class="chip" data-search-cat="Documents">Documents</button>
+          <button type="button" class="chip" data-search-cat="Photos">Photos</button>
+          <button type="button" class="chip" data-search-cat="AudioAll">Audio</button>
+          <button type="button" class="chip" data-search-cat="Videos">Videos</button>
+          <button type="button" class="chip" data-search-cat="TextOnly">Text only</button>
+        </div>
+
+        <div class="results-scroll" id="search-results-list"></div>
+      </section>
+
+      <!-- 3. Global Files & Media Vault Stage -->
+      <section class="stage-panel hidden" id="vault-stage">
+        <header class="stage-header">
+          <div class="stage-header-left">
+            <button type="button" class="icon-btn mobile-only" id="btn-vault-back" aria-label="Back to chats">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+            <div>
+              <h2 class="stage-title">Files Vault</h2>
+              <div class="stage-subtitle">Saved files from chats and groups</div>
+            </div>
+          </div>
+          <div class="vault-filter-input-wrap" style="display:flex;gap:8px;align-items:center">
+            <input type="search" id="vault-search-input" class="compact-input" placeholder="File or sender" aria-label="Filter by filename or sender" />
+            <button type="button" class="btn-secondary btn-sm" id="btn-vault-bulk-zip" title="Download multiple files as ZIP">Bulk ZIP ↓</button>
+          </div>
+        </header>
+
+        <div class="filter-strip" id="vault-category-strip">
+          <button type="button" class="chip active" data-vault-cat="All">All Saved</button>
+          <button type="button" class="chip" data-vault-cat="Documents">Documents (PDF / XLSX)</button>
+          <button type="button" class="chip" data-vault-cat="Photos">Photos</button>
+          <button type="button" class="chip" data-vault-cat="AudioAll">Voice &amp; Audio</button>
+          <button type="button" class="chip" data-vault-cat="Videos">Videos</button>
+          <button type="button" class="chip" data-vault-cat="Stickers">Stickers</button>
+        </div>
+
+        <details id="vault-narrow"><summary>Filter files by chat, date or type</summary>
+          <div class="vault-fields">
+            <label>Find a chat<input id="vault-lookup" type="search" class="compact-input" placeholder="Chat name or number"></label>
+            <label>Chat<select id="vault-chat" class="compact-input"><option value="">All chats and groups</option></select></label>
+            <label>From<input id="vault-from" class="compact-input" type="date"></label>
+            <label>Through<input id="vault-to" class="compact-input" type="date"></label>
+            <label>File type<select id="vault-type" class="compact-input"><option value="">Any type</option><option value="pdf">PDF</option><option value="excel">Excel</option><option value="zip">ZIP</option></select></label>
+          </div>
+        </details>
+        <div id="vault-status" role="status"></div>
+        <div class="vault-scroll" id="vault-grid"></div>
+      </section>
+
+      <!-- 4. Active Conversation Stage -->
+      <section class="stage-panel hidden" id="chat-stage">
+        <header class="chat-header">
+          <div class="chat-header-main">
+            <button type="button" class="icon-btn mobile-back-btn" id="btn-mobile-back" aria-label="Back to chat list">
+              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+
+            <button type="button" class="avatar avatar-btn" id="active-chat-avatar" title="View full-size profile photo" aria-label="View profile photo">?</button>
+
+            <div class="chat-title-block" id="btn-header-open-inspector" role="button" tabindex="0" title="View chat info & transcripts">
+              <div class="chat-title-row">
+                <span class="chat-title-text" id="active-chat-name">Chat</span>
+                <span class="chat-phone-tag hidden" id="active-chat-phone"></span>
+              </div>
+              <div class="chat-subtitle-text" id="active-chat-meta"></div>
+              <div class="chat-subtitle-text presence-line" id="wa-presence" aria-live="polite" hidden></div>
+            </div>
+          </div>
+
+          <div class="chat-header-tools">
+            <button type="button" class="icon-btn" id="btn-jump-date" title="Jump to date" aria-label="Jump to date" aria-haspopup="dialog" aria-controls="chat-calendar">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7.5 3v4M16.5 3v4M3 10h18"/><rect x="7" y="13" width="4" height="4" rx="1" fill="currentColor" stroke="none"/>
+              </svg>
+            </button>
+            <button type="button" class="icon-btn" id="btn-toggle-inchat-search" title="Find in conversation" aria-label="Find in conversation">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+              </svg>
+            </button>
+            <details id="conversation-tools"><summary aria-label="Conversation tools" title="Conversation tools"><span>Tools ⌄</span><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><circle cx="10" cy="4" r="1.7"/><circle cx="10" cy="10" r="1.7"/><circle cx="10" cy="16" r="1.7"/></svg></summary>
+            <div class="conversation-menu">
+            <button type="button" class="menu-action" id="menu-jump-date" aria-haspopup="dialog" aria-controls="chat-calendar">Jump to date</button>
+            <button type="button" class="menu-action" id="select-messages">Select messages (forward / download)</button>
+            <label for="month-jump-select">Filter by month</label>
+            <select id="month-jump-select" class="month-select" title="Filter conversation by archived month" aria-label="Filter by month">
+              <option value="">Latest</option>
+            </select>
+
+            <button type="button" class="menu-action" id="btn-open-bulk-download">Download attachments (.zip)
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+            </button>
+
+</div></details>
+            <button type="button" class="icon-btn" id="btn-toggle-inspector" title="Chat info & monthly transcripts" aria-label="Chat info and transcripts">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <button type="button" class="btn-ghost btn-sm hidden" id="back-results">← Back to search results</button>
+        <!-- Collapsible In-Chat Search Bar -->
+        <div class="inchat-search-bar hidden" id="inchat-search-bar">
+          <input
+            type="search"
+            id="inchat-search-input"
+            placeholder="Find words or filenames…"
+            aria-label="Find in conversation"
+            aria-describedby="match-status"
+            enterkeyhint="next"
+            title="Enter for older, Shift+Enter for newer"
+            autocomplete="off"
+          />
+          <small id="match-status" role="status" aria-atomic="true"></small>
+          <div class="match-nav" role="group" aria-label="Search matches">
+            <button type="button" id="match-oldest" title="Jump to oldest match (Ctrl+End)" disabled>Oldest</button>
+            <button type="button" id="match-older" aria-label="Older match" title="Older match (Enter)" disabled>↑</button>
+            <button type="button" id="match-newer" aria-label="Newer match" title="Newer match (Shift+Enter)" disabled>↓</button>
+            <button type="button" id="match-newest" title="Jump to newest match (Ctrl+Home)" disabled>Newest</button>
+          </div>
+          <button type="button" class="icon-btn" id="btn-close-inchat-search" aria-label="Close search" title="Close search (Esc)">×</button>
+        </div>
+
+        <!-- Category Filter Strip inside Chat -->
+        <div class="filter-strip" id="chat-category-strip">
+          <button type="button" class="chip active" data-cat="All">All</button>
+          <button type="button" class="chip" data-cat="Pinned" title="Pinned messages and media in this archive">
+            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h10m-9 0v7l-3 3v2h14v-2l-3-3V4m-4 12v6" transform="rotate(38 12 12) translate(-2 0)"/></svg>
+            Pinned
+          </button>
+          <button type="button" class="chip" data-cat="Documents">Docs</button>
+          <button type="button" class="chip" data-cat="Photos">Photos</button>
+          <button type="button" class="chip" data-cat="AudioAll">Audio</button>
+          <button type="button" class="chip" data-cat="Videos">Videos</button>
+          <button type="button" class="chip" data-cat="Stickers">Stickers</button>
+        </div>
+
+        <div class="month-filter-banner hidden" id="month-filter-banner" role="region" aria-label="Active month filter">
+          <div class="month-filter-info">
+            <span class="month-filter-pill" id="month-filter-label">Month</span>
+            <div class="month-filter-step">
+              <button type="button" class="btn-ghost btn-sm" id="btn-month-prev" title="Previous archived month" aria-label="Previous month">‹ Prev</button>
+              <button type="button" class="btn-ghost btn-sm" id="btn-month-next" title="Next archived month" aria-label="Next month">Next ›</button>
+            </div>
+          </div>
+          <div class="month-filter-actions">
+            <button type="button" class="btn-ghost btn-sm" id="btn-month-zip" title="Download this month's attachments as ZIP">ZIP ↓</button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-exit-month">Back to Latest ✕</button>
+          </div>
+        </div>
+
+        <div id="forward-selection" hidden>
+          <button type="button" id="clear-selection" class="btn-ghost btn-sm">Cancel</button>
+          <span id="selection-count" aria-live="polite">Select messages</span>
+          <button type="button" id="download-selected" class="btn-ghost btn-sm" hidden>Download .zip</button>
+          <button type="button" id="forward-selected" class="btn-secondary btn-sm" disabled>Forward</button>
+        </div>
+        <!-- Messages Timeline -->
+        <div class="messages-viewport" id="messages-viewport">
+          <div id="older-loader-slot" class="pagination-slot hidden">
+            <button type="button" class="pagination-btn" id="btn-load-older">↑ Load older messages</button>
+          </div>
+
+          <div id="messages-list" class="messages-list"></div>
+
+          <div id="newer-loader-slot" class="pagination-slot hidden">
+            <button type="button" class="pagination-btn" id="btn-load-newer">↓ Load newer messages</button>
+          </div>
+        </div>
+
+        <!-- Floating Jump-to-Latest Button -->
+        <button type="button" class="fab-latest hidden" id="btn-jump-latest" title="Jump to latest messages">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          <span>Latest</span>
+        </button>
+
+        <!-- Drag & Drop Overlay -->
+        <div class="drop-overlay hidden" id="chat-drop-overlay">
+          <div class="drop-overlay-box">Drop files or images to attach to this chat</div>
+        </div>
+
+        <!-- Outbound Message & Attachment Composer -->
+        <footer class="chat-composer" id="chat-composer">
+          <!-- Quoted Reply Preview -->
+          <div class="composer-reply-bar hidden" id="composer-reply-bar">
+            <div class="composer-reply-body">
+              <div class="composer-reply-sender" id="composer-reply-sender">Replying to</div>
+              <div class="composer-reply-snippet" id="composer-reply-snippet"></div>
+            </div>
+            <button type="button" class="icon-btn" id="btn-cancel-reply" aria-label="Cancel reply">✕</button>
+          </div>
+
+          <!-- Staged Files / Pasted Screenshots Preview -->
+          <div class="composer-files-bar hidden" id="composer-files-bar">
+            <div class="staged-files-list" id="staged-files-list"></div>
+            <div class="staged-files-opts">
+              <label class="send-as-doc-toggle" id="send-as-doc-wrap">
+                <input type="checkbox" id="chk-send-as-doc" />
+                <span>Send images uncompressed (as Document)</span>
+              </label>
+              <button type="button" class="btn-ghost btn-sm" id="btn-clear-staged-files">Clear all</button>
+            </div>
+          </div>
+
+          <div class="composer-input-row">
+            <input type="file" id="composer-file-input" multiple class="hidden" />
+            <button type="button" class="icon-btn composer-attach-btn" id="btn-composer-attach" title="Attach photos, documents, audio, or video" aria-label="Attach files">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+              </svg>
+            </button>
+
+            <textarea
+              id="composer-input"
+              class="composer-textarea"
+              rows="1"
+              placeholder="Write a message…" aria-label="Message or attachment caption"
+            ></textarea>
+
+            <button type="button" class="composer-send-btn" id="btn-composer-send" title="Send WhatsApp message" aria-label="Send message">
+              <svg id="icon-send-arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>
+              </svg>
+              <span id="composer-send-spinner" class="send-spinner hidden"></span>
+            </button>
+          </div>
+        </footer>
+      </section>
+    </main>
+
+    <!-- RIGHT INSPECTOR DRAWER (Desktop side panel / Mobile slide-over) -->
+    <div class="drawer-backdrop hidden" id="inspector-backdrop"></div>
+    <aside class="inspector-drawer hidden" id="inspector-drawer" aria-label="Chat details and transcripts">
+      <header class="inspector-header">
+        <h3>Chat Archive Details</h3>
+        <button type="button" class="icon-btn" id="btn-close-inspector" aria-label="Close details">✕</button>
+      </header>
+      <div class="inspector-body" id="inspector-body"></div>
+    </aside>
+  </div>
+
+  <dialog id="chat-calendar" aria-labelledby="calendar-title" aria-describedby="calendar-status">
+    <div class="calendar-body">
+      <header>
+        <h2 id="calendar-title">Jump to date</h2>
+        <abbr title="India Standard Time">IST</abbr>
+        <button type="button" class="icon-btn" id="calendar-close" aria-label="Close calendar" autofocus>×</button>
+      </header>
+      <div id="calendar-nav" hidden>
+        <button type="button" class="icon-btn" id="calendar-prev" aria-label="Previous month with messages" title="Previous month with messages">‹</button>
+        <select id="calendar-month" aria-label="Month and year"></select>
+        <button type="button" class="icon-btn" id="calendar-next" aria-label="Next month with messages" title="Next month with messages">›</button>
+      </div>
+      <div id="calendar-dates" hidden>
+        <div class="weekdays" aria-hidden="true"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>
+        <div id="calendar-days" role="group" aria-label="Days with messages"></div>
+      </div>
+      <div class="calendar-note">
+        <div id="calendar-status" role="status" aria-atomic="true"></div>
+        <button type="button" class="btn-ghost btn-sm" id="calendar-retry" hidden>Refresh calendar</button>
+        <div id="calendar-filters" hidden></div>
+      </div>
+      <footer id="calendar-shortcuts" hidden>
+        <button type="button" id="calendar-first">First day<strong></strong></button>
+        <button type="button" id="calendar-last">Latest day<strong></strong></button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog id="archive-action-dialog" aria-labelledby="archive-action-title"><form id="archive-action-form" class="forward-form">
+    <h2 id="archive-action-title"></h2><p id="archive-action-note" role="status"></p>
+    <label id="archive-action-label">New value<textarea id="archive-action-value" class="modal-textarea" rows="3"></textarea></label>
+    <div class="drawer-actions"><button type="button" class="btn-ghost" id="archive-action-cancel">Cancel</button><button class="btn-secondary" id="archive-action-submit">Save</button></div>
+  </form></dialog>
+  <dialog id="forward-dialog" aria-labelledby="forward-heading">
+    <form id="forward-form" class="forward-form">
+      <header><h2 id="forward-heading">Forward message</h2><button type="button" class="icon-btn" id="forward-close" aria-label="Close">✕</button></header>
+      <p id="forward-preview"></p>
+      <button type="button" id="forward-more" class="btn-ghost btn-sm">Select more messages</button>
+      <label for="forward-filter">Find a chat or enter a new number</label><input id="forward-filter" class="compact-input" type="search" placeholder="Name, 10-digit mobile or +country code" maxlength="120" autocomplete="off">
+      <label for="forward-to">Send to</label><select id="forward-to" size="6" required></select>
+      <span class="forward-note" id="forward-note" role="status">Choose a chat or search your contacts.</span>
+      <button class="btn-secondary" id="forward-submit" disabled>Forward</button>
+    </form>
+  </dialog>
+  <dialog id="message-info-dialog" aria-labelledby="msg-info-title">
+    <div class="forward-form">
+      <header>
+        <h2 id="msg-info-title">Message info</h2>
+        <button type="button" class="icon-btn" id="msg-info-close" aria-label="Close">✕</button>
+      </header>
+      <div id="msg-info-body" class="msg-info-body"></div>
+    </div>
+  </dialog>
+  <div class="modal-overlay hidden" id="lightbox-modal" role="dialog" aria-modal="true" aria-label="Image preview">
+    <div class="lightbox-topbar">
+      <div class="lightbox-caption-wrap">
+        <div class="lightbox-title" id="lightbox-title">Image</div>
+        <div class="lightbox-sub" id="lightbox-sub"></div>
+      </div>
+      <div class="lightbox-actions">
+        <a id="lightbox-drive-link" class="btn-ghost btn-sm lightbox-tool-btn hidden" href="#" target="_blank" rel="noreferrer">Drive ↗</a>
+        <a id="lightbox-download" class="btn-secondary btn-sm" href="#" download>Download</a>
+        <button type="button" class="icon-btn lightbox-close" id="btn-close-lightbox" aria-label="Close preview">✕</button>
+      </div>
+    </div>
+    <div class="lightbox-stage" id="lightbox-stage">
+      <button type="button" class="lightbox-nav prev" id="btn-lightbox-prev" aria-label="Previous image">‹</button>
+      <div class="lightbox-loading hidden" id="lightbox-loading" aria-live="polite">Loading full photo…</div>
+      <img id="lightbox-img" src="" alt="" draggable="false" />
+      <button type="button" class="lightbox-nav next" id="btn-lightbox-next" aria-label="Next image">›</button>
+    </div>
+    <div class="lightbox-dock" id="lightbox-dock" role="toolbar" aria-label="Image controls">
+      <button type="button" class="btn-ghost btn-sm lightbox-tool-btn" id="btn-rotate-left" title="Rotate counter-clockwise (Shift+R)" aria-label="Rotate left">↺ -90°</button>
+      <button type="button" class="btn-ghost btn-sm lightbox-tool-btn" id="btn-rotate-right" title="Rotate clockwise (R)" aria-label="Rotate right">↻ +90°</button>
+      <span class="lightbox-dock-sep" aria-hidden="true"></span>
+      <button type="button" class="btn-ghost btn-sm lightbox-tool-btn" id="btn-zoom-out" title="Zoom out (-)" aria-label="Zoom out">−</button>
+      <button type="button" class="btn-ghost btn-sm lightbox-tool-btn lightbox-zoom-readout" id="btn-zoom-reset" title="Reset zoom and position (0)" aria-label="Reset zoom">100%</button>
+      <button type="button" class="btn-ghost btn-sm lightbox-tool-btn" id="btn-zoom-in" title="Zoom in (+)" aria-label="Zoom in">+</button>
+    </div>
+  </div>
+
+  <!-- TRANSCRIPT MARKDOWN READER MODAL -->
+  <div class="modal-overlay hidden" id="transcript-modal" role="dialog" aria-modal="true" aria-label="Monthly transcript">
+    <div class="dialog-card dialog-wide">
+      <header class="dialog-header">
+        <div>
+          <h3 id="transcript-modal-title">Monthly Transcript</h3>
+          <div class="dialog-sub" id="transcript-modal-sub">Markdown archive</div>
+        </div>
+        <div class="dialog-header-actions">
+          <button type="button" class="btn-ghost btn-sm" id="btn-copy-transcript">Copy Markdown</button>
+          <a id="btn-download-transcript" class="btn-secondary btn-sm" href="#" download>Download .md</a>
+          <button type="button" class="icon-btn" id="btn-close-transcript" aria-label="Close">✕</button>
+        </div>
+      </header>
+      <pre class="transcript-pre" id="transcript-modal-content">Loading...</pre>
+    </div>
+  </div>
+
+  <!-- NEW WHATSAPP MESSAGE MODAL -->
+  <div class="modal-overlay hidden" id="new-message-modal" role="dialog" aria-modal="true" aria-label="New WhatsApp message">
+    <div class="dialog-card">
+      <header class="dialog-header">
+        <div>
+          <h3>New WhatsApp Message</h3>
+          <div class="dialog-sub">Message any WhatsApp phone number (10-digit Indian or +country code)</div>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-new-message" aria-label="Close">✕</button>
+      </header>
+      <div class="dialog-body">
+        <label class="adv-field">
+          <span>Phone Number *</span>
+          <input type="tel" id="new-msg-phone" class="compact-input" placeholder="e.g. 9876543210 or +919876543210" autocomplete="off" />
+        </label>
+        <label class="adv-field">
+          <span>Contact Name (Optional — saves to archive)</span>
+          <input type="text" id="new-msg-name" class="compact-input" placeholder="e.g. Rajesh Sharma GST" autocomplete="off" />
+        </label>
+        <label class="adv-field">
+          <span>Message (Optional — leave blank to open chat first)</span>
+          <textarea id="new-msg-text" class="modal-textarea" rows="3" placeholder="Type message or open chat to send attachments..."></textarea>
+        </label>
+        <div id="new-msg-error" class="hidden" style="color:var(--danger);font-size:12.5px"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn-ghost" id="btn-cancel-new-message">Cancel</button>
+          <button type="button" class="btn-ghost" id="btn-open-number-chat">Open Chat</button>
+          <button type="button" class="btn-secondary" id="btn-send-new-message">Send Message</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BULK MULTI-MEDIA ZIP DOWNLOAD MODAL -->
+  <div class="modal-overlay hidden" id="bulk-download-modal" role="dialog" aria-modal="true" aria-label="Bulk media download">
+    <div class="dialog-card">
+      <header class="dialog-header">
+        <div>
+          <h3>Bulk Download Media (.zip)</h3>
+          <div class="dialog-sub">Download multiple saved attachments for a date range &amp; type</div>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-bulk-download" aria-label="Close">✕</button>
+      </header>
+      <div class="dialog-body">
+        <label class="adv-field">
+          <span>Conversation</span>
+          <select id="bulk-chat-select" class="compact-input"></select>
+          <input id="bulk-lookup" class="compact-input" type="search" placeholder="Find any chat…" aria-label="Find chat for downloads">
+        </label>
+
+        <div class="adv-field">
+          <span>Quick Period Presets</span>
+          <div class="adv-presets" id="bulk-period-presets">
+            <button type="button" class="chip" data-bulk-preset="this_month">This Month</button>
+            <button type="button" class="chip" data-bulk-preset="last_month">Last Month</button>
+            <button type="button" class="chip" data-bulk-preset="30d">Last 30 Days</button>
+            <button type="button" class="chip" data-bulk-preset="90d">Last 90 Days</button>
+            <button type="button" class="chip" data-bulk-preset="year">This Year</button>
+            <button type="button" class="chip active" data-bulk-preset="all">All Time</button>
+          </div>
+        </div>
+
+        <div class="adv-grid">
+          <label class="adv-field">
+            <span>From Date</span>
+            <input type="date" id="bulk-from-date" class="compact-input" />
+          </label>
+          <label class="adv-field">
+            <span>To Date</span>
+            <input type="date" id="bulk-to-date" class="compact-input" />
+          </label>
+        </div>
+
+        <div class="adv-field">
+          <span>Media Types to Include</span>
+          <div class="bulk-type-checks" id="bulk-type-checks">
+            <label class="check-pill"><input type="checkbox" value="Documents" checked /> <span>📄 Documents</span></label>
+            <label class="check-pill"><input type="checkbox" value="Photos" checked /> <span>🖼️ Photos</span></label>
+            <label class="check-pill"><input type="checkbox" value="Videos" /> <span>🎬 Videos</span></label>
+            <label class="check-pill"><input type="checkbox" value="AudioAll" /> <span>🎤 Audio / Voice</span></label>
+            <label class="check-pill"><input type="checkbox" value="Stickers" /> <span>🎨 Stickers</span></label>
+          </div>
+        </div>
+
+        <label class="adv-field">
+          <span>Direction</span>
+          <select id="bulk-direction" class="compact-input">
+            <option value="all">Both Received &amp; Sent</option>
+            <option value="in">Received Only</option>
+            <option value="out">Sent by Me Only</option>
+          </select>
+        </label>
+
+        <div class="inspector-section" id="bulk-summary-box">
+          <div style="color:var(--text-muted);font-size:12.5px">Checking matching saved files...</div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="button" class="btn-ghost" id="btn-cancel-bulk">Cancel</button>
+          <a id="btn-start-bulk-zip" class="btn-secondary" href="#">Download .zip</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SYSTEM STATUS & BACKUP MODAL -->
+  <div class="modal-overlay hidden" id="status-modal" role="dialog" aria-modal="true" aria-label="System and backup status">
+    <div class="dialog-card">
+      <header class="dialog-header">
+        <div>
+          <h3>System &amp; Backup</h3>
+          <div class="dialog-sub" id="system-summary" role="status">Checking status…</div>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-status" aria-label="Close">✕</button>
+      </header>
+      <div class="settings-scroll">
+      <details id="device-privacy" class="device-privacy"><summary>WhatsApp privacy · On this device</summary><div class="desktop-alert-settings">
+              <label><input type="checkbox" id="wa-online-opt" checked> Show me online in an open chat</label>
+              <label><input type="checkbox" id="wa-typing-opt"> Share my typing indicator</label>
+              <label><input type="checkbox" id="wa-read-opt" checked> Send WhatsApp read receipts for visible messages</label>
+              <small id="wa-audience">Visibility also follows WhatsApp’s Last seen &amp; online settings.</small>
+            </div></details>
+      <fieldset class="desktop-alert-settings"><legend>On this browser</legend>
+        <label><input id="desktop-alert-opt" type="checkbox"> Desktop notifications (direct chats only)</label>
+        <label><input id="desktop-sound-opt" type="checkbox"> Notification sound</label>
+        <small id="desktop-alert-note" role="status"></small>
+      </fieldset>
+      <div class="dialog-body" id="status-modal-body"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATION -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/conversation.js" defer></script>
+  <script src="/archive-tools.js" defer></script>
+  <script src="/sidebar.js" defer></script>
+  <script src="/desktop-alerts.js" defer></script>
+  <script src="/app.js" defer></script>
+</body>
+</html>

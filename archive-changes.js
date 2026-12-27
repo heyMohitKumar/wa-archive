@@ -1,0 +1,52 @@
+// Edits and revocations are evidence about a particular (chat, message), not new messages.
+export const EDIT_SECONDS=15*60, DELETE_SECONDS=60*60*60;
+export function messageChanges({db,canonical,notify,dirty,sock,originalKey,readText,forgotten=()=>false}) {
+  db.exec(`CREATE TABLE IF NOT EXISTS pending_mutations(chat TEXT,id TEXT,kind TEXT,at INTEGER,value TEXT,actor TEXT,PRIMARY KEY(chat,id,kind)) WITHOUT ROWID`);
+  const row=db.prepare('SELECT * FROM messages WHERE chat_id=? AND msg_id=?');
+  const queue=db.prepare(`INSERT INTO pending_mutations VALUES(?,?,?,?,?,?) ON CONFLICT(chat,id,kind) DO UPDATE SET at=excluded.at,value=excluded.value,actor=excluded.actor WHERE excluded.at>at OR (excluded.at=at AND excluded.kind='edit' AND excluded.value IS NOT value)`);
+  const latest=db.prepare('SELECT msg_id FROM messages WHERE chat_id=? ORDER BY timestamp DESC,rowid DESC LIMIT 1');
+  const apply=db.transaction((chat,id,kind,at,value,actor)=>{
+    if(!chat||typeof id!=='string'||!id||!Number.isSafeInteger(at)||at<=0||forgotten(chat,id))return;
+    const r=row.get(chat,id);
+    if(!r){queue.run(chat,id,kind,at,value,actor);return;}
+    let preview;
+    if(kind==='revoke'){
+      if(r.revoked_at)return;
+      const label=actor && r.sender_jid && canonical(actor)!==canonical(r.sender_jid) && chat.endsWith('@g.us')?'Deleted for everyone':r.from_me?'Deleted for everyone':'Deleted by sender';
+      db.prepare('UPDATE messages SET revoked_at=?,revoke_label=? WHERE chat_id=? AND msg_id=?').run(at,label,chat,id);preview=`[${label}]`;
+    }else{
+      if(r.revoked_at||r.edited_at>at||typeof value!=='string'||(r.edited_at && r.text_content===value))return;
+      // Preserve the original wire content, quote and attachment keys for archival use.
+      db.prepare('UPDATE messages SET text_content=?,edited_at=? WHERE chat_id=? AND msg_id=?').run(value,at,chat,id);
+      db.prepare('UPDATE messages_fts SET text_content=? WHERE chat_id=? AND msg_id=?').run(value,chat,id);preview=value;
+    }
+    if(latest.get(chat)?.msg_id===id)db.prepare('UPDATE chats SET last_message_preview=? WHERE chat_id=?').run(preview,chat);
+    dirty(chat,r.year_month);notify({type:'archive_change',chat_id:chat,msg_id:id,text_content:kind==='edit'?value:r.text_content,edited_at:kind==='edit'?at:r.edited_at,revoked_at:kind==='revoke'?at:null,revoke_label:kind==='revoke'?preview.slice(1,-1):null});
+  });
+  function flush(chat,id){const rows=db.prepare('SELECT * FROM pending_mutations WHERE chat=? AND id=? ORDER BY at').all(chat,id);if(rows.length&&row.get(chat,id))db.transaction(()=>{for(const m of rows)apply(chat,id,m.kind,m.at,m.value,m.actor);db.prepare('DELETE FROM pending_mutations WHERE chat=? AND id=?').run(chat,id);})();return rows.length;}
+  function merge(old,dest){for(const p of db.prepare('SELECT * FROM pending_mutations WHERE chat=?').all(old))queue.run(dest,p.id,p.kind,p.at,p.value,p.actor);
+    db.prepare('DELETE FROM pending_mutations WHERE chat=?').run(old);
+    for(const r of db.prepare('SELECT DISTINCT p.id FROM pending_mutations p JOIN messages m ON m.chat_id=p.chat AND m.msg_id=p.id WHERE p.chat=?').all(dest))flush(dest,r.id);}
+  function event(key,kind,stamp,content,dest){if(!key?.remoteJid||!key.id)return;
+    const chat=dest||canonical(key.remoteJid);
+    const t=Number(stamp)||Date.now(),text=kind==='edit'?readText(content):null;
+    if(kind==='edit'&&typeof text!=='string')return;
+    apply(chat,key.id,kind,Math.floor(t<1e11?t*1000:t),text,key.participant||null);
+  }
+  const active=new Set();
+  function install(app){app.post('/api/message-action',async(req,res)=>{
+    if(!req.is('application/json')||req.get('X-Archive-Action')!=='message')return res.sendStatus(403);
+    const {chat_id,id,action,text}=req.body||{};if(typeof chat_id!=='string'||typeof id!=='string'||!['edit','revoke'].includes(action))return res.sendStatus(400);
+    const chat=canonical(chat_id),r=row.get(chat,id);if(!r)return res.sendStatus(404);
+    if(!r.from_me)return res.status(403).json({error:'You can only change messages you sent.'});
+    const age=Date.now()/1000-r.timestamp;
+    if(r.revoked_at||age< -5||age>=(action==='edit'?EDIT_SECONDS:DELETE_SECONDS))return res.status(409).json({error:'This message can no longer be changed.'});
+    if(action==='edit'&&(!['conversation','extendedTextMessage'].includes(r.msg_type)||typeof text!=='string'||!text.trim()||text.length>16000))return res.status(400).json({error:'Choose a text message and enter 1–16,000 characters.'});
+    const s=sock();if(!s)return res.status(503).json({error:'WhatsApp is disconnected.'});
+    const lock=JSON.stringify([chat,id]);if(active.has(lock))return res.sendStatus(409);active.add(lock);
+    try{const key=originalKey(r);const at=Date.now();await s.sendMessage(key.remoteJid,action==='edit'?{text:text.trim(),edit:key,linkPreview:null}:{delete:key});
+      apply(canonical(chat),id,action,at,action==='edit'?text.trim():null,null);res.json({ok:true});
+    }catch{return res.status(502).json({error:'WhatsApp did not confirm the request. Check the conversation before retrying.'});}finally{active.delete(lock);}
+  });}
+  return {event,flush,merge,install};
+}

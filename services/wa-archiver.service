@@ -1,0 +1,28 @@
+[Unit]
+Description=WhatsApp Baileys Google Drive Archiver & Web UI
+After=network-online.target wa-rclone-media.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kamlesh
+UMask=0077
+WorkingDirectory=/opt/wa-archiver
+EnvironmentFile=/etc/wa-archiver.env
+Environment=PATH=/opt/wa-archiver/runtime/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Kolkata
+Environment=PORT=3000
+Environment=RCLONE_SERVE_URL=http://127.0.0.1:8081
+Environment=DATA_DIR=/var/lib/wa-archive
+# Limit glibc arenas and allow large temporary photo buffers to return to Linux.
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=131072
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+# Give TCP time to retransmit before Node abandons IPv4 for an IPv6 address.
+ExecStart=/opt/wa-archiver/runtime/bin/node --max-old-space-size=384 --max-semi-space-size=2 --network-family-autoselection-attempt-timeout=4000 /opt/wa-archiver/server.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
