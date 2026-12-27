@@ -19,6 +19,7 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import NodeCache from '@cacheable/node-cache';
 import {disconnectInfo,retryDelay} from './socket-retry.js';
+import {migrateSpaces, installSpaces, validateSpaces} from './spaces.js';
 import { installSearchIndex, substringFilter, chatMatches } from './archive-search.js';
 import { videoPairLookup, withVideoAssociation } from './video-pairs.js';
 import Database from "better-sqlite3";
@@ -174,6 +175,7 @@ db.exec(`
 `);
 
 installSearchIndex(db);
+migrateSpaces(db);
 
 // Schema migrations for Google Drive direct File/Folder ID linking
 const chatCols = new Set(db.prepare(`PRAGMA table_info(chats)`).all().map(c => c.name));
@@ -2107,6 +2109,7 @@ async function backupSqliteDatabaseToDrive(isScheduledOrInitial = true) {
         if(snapshot.prepare("SELECT 1 FROM inbox_deletions WHERE json_extract(job,'$.stage')='records' LIMIT 1").get())
           continue; // a deletion landed while SQLite was copying pages
         if(snapshot.pragma('integrity_check',{simple:true})!=='ok')throw Error('Snapshot integrity');
+        validateSpaces(snapshot);
         break;
       }finally{snapshot.close();}
     }
@@ -3103,7 +3106,7 @@ app.use((req,res,next)=>{
   if(!['127.0.0.1','::1',...tailIPs].includes(address))return res.sendStatus(403);
   res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
     'X-Frame-Options':'DENY','Cross-Origin-Resource-Policy':'same-origin'});
-  if(!req.path.startsWith('/api/'))return next();
+  if(!req.path.toLowerCase().startsWith('/api/'))return next();
   res.set('Cache-Control','private, no-store');
   if(stopping)return res.sendStatus(503);
   if(req.get('Sec-Fetch-Site')==='cross-site')return res.sendStatus(403);
@@ -3111,15 +3114,21 @@ app.use((req,res,next)=>{
   if(origin&&origin!==`http://${req.get('host')}`&&origin!==`https://${req.get('host')}`)return res.sendStatus(403);
   if(req.method==='POST'&&!req.is('application/json')&&!req.get('X-Archive-Action')&&
      !(req.path==='/api/send-media'&&req.get('X-File-Mime'))&&!origin)return res.sendStatus(403);
+  if(req.get('X-Archive-Action')==='spaces' && req.path!=='/api/spaces')return res.sendStatus(403);
   const key=req.get('X-Archive-Operation');
   if(key&&!/^[a-f0-9]{32}$/.test(key))return res.sendStatus(400);
   operations.run({key},next);
 });
 app.use(express.json({ limit: "32kb" }));
+// JSON parser errors can contain excerpts of private text. Keep them out of logs and responses.
+app.use('/api/spaces',(err,req,res,next)=>{
+  res.status(err.status === 413 ? 413 : 400).json({error:'Invalid space request'});
+});
 app.use(express.static(path.join(__dirname, "public")));
 live.install(app);
 photos.install(app);changes.install(app);
 inbox.install(app);
+installSpaces(app,db);
 app.use(['/api/send-media','/api/send-text','/api/chats/start-number','/api/message-action'],(req,res,next)=>{outboundRequests++;res.once('close',()=>outboundRequests--);next();});
 
 app.get("/api/status", (req, res) => {

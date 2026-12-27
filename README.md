@@ -46,6 +46,20 @@ The last full backup timestamp advances only after both database copies and the 
 
 WhatsApp dual-upload videos share one player in chat, search and Files Vault. The browser chooses HD when supported and falls back to the compatible version if HEVC is unavailable or opens as audio only. Both downloads are available. Grouping is display-only: the archive retains both message IDs, original files and transcript links, without transcoding. Older uploads without a parent key require complementary WhatsApp video markers and an unambiguous match; timestamps alone never group videos.
 
+## Private Spaces development milestone 1
+
+This branch adds private text entries and read-only entry links. Anyone with archive access can read them. They work while WhatsApp is disconnected. They have no chat addresses, delivery state or WhatsApp actions. The Spaces tab, checklists, file retention, message saves, routing and unified search are later work.
+
+- Read `GET /api/spaces` or `?archived=1`. Use `before=<space ID>` for the next page. Read `GET /api/spaces/<space ID>/entries` with optional `before` or `after` entry ID. Pages contain up to 100 records. Entry history is chronological.
+- `GET /api/spaces/entries/<entry ID>` returns the current space, entry and up to 25 neighbors on each side. Use the returned relative `link` including its fragment to open a highlighted entry. Moving retains its link and creation time. A copy starts unpinned with a new ID and creation time. Deleted links return 404.
+- Write JSON to `POST /api/spaces` with `X-Archive-Action: spaces` and a fresh 32-character lowercase hex `X-Archive-Operation` token per action. Retry identical requests with the same token to recover the resulting ID. Fetch the latest record after a write. Existing targets require the current integer `version`. Reload on conflict.
+- Use `action` equal to `create-space` (name and optional icon), `update-space` (space_id and changes to name, icon, pinned or archived), or `delete-space` (space_id). Inbox has ID `inbox`. Its name, active state and identity are protected.
+- Use `create-entry` (space_id, text, optional reply_to), `update-entry` (entry_id and text or pinned), `copy-entry` or `move-entry` (entry_id, destination space ID in `destination`), or `delete-entry` (entry_id). Text supports multiple lines within 16,000 UTF-16 units and the existing 32 KiB JSON limit. Pin and archive changes take booleans. Both deletes require `confirm` equal to the target ID. Deleting a space permanently removes its entries.
+
+**Recovery.** Startup adds `spaces`, `space_entries` and `space_operations` to the existing SQLite archive transactionally and seeds one Inbox. Existing WhatsApp tables and indexes keep their keys. Verified database backups include the private rows and retry records. Restore validation accepts pre-Spaces archives and checks upgraded snapshots for Inbox and entry ownership. Older snapshots can retain previously deleted text. Database snapshots exclude browser drafts and media bytes. Files awaiting upload need separate protection.
+
+Before any separately authorized upgrade, preserve a consistent recovery point, session and outstanding local data. Rehearse on an isolated copy and check Inbox, entry links, existing search and outstanding jobs. Roll back only to compatible code with the writer stopped, keeping the current database and queues intact. The December code ignores these tables. Leave them in place for a subsequent upgrade. This change adds files and changes the validator, so the existing replacement-only updater cannot apply it. Never run the installer for an ordinary update.
+
 ## Choosing a new VM
 
 The kit is portable; the installer does not call a cloud provider's API. Provide outbound internet, keep the UI private, and check your provider's current disk, IP and egress charges. See **Deploy or migrate to a small VM** below for the actual cutover steps.

@@ -177,6 +177,26 @@ assert.equal(health('backup').session,'verified');
 console.log('PASS disk error retry, transcript verification, partial vs complete backup');
 const server=app.listen(0,'127.0.0.1');await once(server,'listening');
 const url='http://127.0.0.1:'+server.address().port;
+// Trap both the normal send path (including forwards) and live-chat side effects.
+const priorSocket=activeSocket, priorSends=sends, privateCalls=[];
+const trap=method=>async()=>{privateCalls.push(method);throw Error('Unexpected WhatsApp operation');};
+activeSocket={...sock,...Object.fromEntries(['sendMessage','relayMessage','sendPresenceUpdate','readMessages',
+  'sendReceipt','sendReceipts','presenceSubscribe','chatModify','forwardMessage'].map(k=>[k,trap(k)]))};
+const privatePost=async body=>{
+  const r=await fetch(url+'/api/spaces',{method:'POST',headers:{'Content-Type':'application/json',
+    'X-Archive-Action':'spaces','X-Archive-Operation':crypto.randomBytes(16).toString('hex')},body:JSON.stringify(body)});
+  assert.equal(r.status,200);
+  return (await r.json()).id;
+};
+const privateEntry=await privatePost({action:'create-entry',space_id:'inbox',text:'Private fixture'});
+await privatePost({action:'update-entry',entry_id:privateEntry,version:1,text:'Edited fixture',pinned:true});
+const privateContext=await (await fetch(url+'/api/spaces/entries/'+privateEntry)).json();
+assert.equal((await fetch(url+privateContext.entry.link)).status,200);
+await new Promise(setImmediate);
+assert.deepEqual(privateCalls,[]);
+assert.equal(sends,priorSends);
+activeSocket=priorSocket;
+console.log('PASS private entry operations and deep link produce zero WhatsApp calls');
 const stable=url+'/api/media?'+new URLSearchParams({chat:jid,mid:'A123456'});
 const moving=rename('Fixture Test');
 await new Promise(r=>setImmediate(r));
@@ -391,6 +411,9 @@ console.log('PASS permanent deletion while reconciliation blocked, visibility, r
 assert.equal(await duringDeletion,true);
 const restored=new Database(path.join(RCLONE_REMOTE,'_System_Backup','archive.sqlite'),{readonly:true,fileMustExist:true});
 try{
+  validateSpaces(restored);
+  assert.deepEqual(restored.prepare('SELECT space_id,text,pinned FROM space_entries WHERE id=?').get(privateEntry),
+    {space_id:'inbox',text:'Edited fixture',pinned:1});
   assert.equal(restored.prepare("SELECT count(*) FROM messages WHERE typeof(chat_id)='blob'").pluck().get(),0);
   assert.equal(restored.prepare("SELECT count(*) FROM messages_fts WHERE chat_id=? AND msg_id=?").pluck().get(group,photo.msg_id),0);
   assert.equal(restored.prepare('SELECT count(*) FROM inbox_deletions').pluck().get(),1);

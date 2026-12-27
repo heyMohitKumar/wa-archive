@@ -13,5 +13,6 @@ try {
     'SELECT id,pn_jid,lid_jid,phone_number,saved_name,push_name FROM contacts LIMIT 0',
     "SELECT msg_id,chat_id,text_content FROM messages_fts WHERE messages_fts MATCH 'waarchivevalidation' LIMIT 1",
   ]) db.prepare(sql).all();
+  require("../spaces.js").validateSpaces(db, true);
   console.log('Validated archive database and FTS5 index.');
 } finally { db.close(); }
