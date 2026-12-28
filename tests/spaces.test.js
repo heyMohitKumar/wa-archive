@@ -20,6 +20,12 @@ import {noteRouter,normalizeTag,routedText} from '../space-routing.js';
 const beforeRouting = `DROP TABLE space_routes; DROP INDEX spaces_recent;
   ALTER TABLE spaces DROP COLUMN last_used; ALTER TABLE space_sources DROP COLUMN hidden_tags;
   ALTER TABLE space_operations DROP COLUMN batch;`;
+const beforeUnified = ['entry_words','item_words','snapshot_words','original_names'].map(name=>
+  `DROP TRIGGER ${name}_insert; DROP TRIGGER ${name}_delete; DROP TRIGGER ${name}_update; DROP TABLE ${name};`
+).join('\n')+`
+  DROP INDEX space_global_time; DROP INDEX space_global_pins; DROP INDEX message_global_pins;
+  DROP TRIGGER chat_retired; DROP TABLE chat_notes; DROP TABLE chat_transitions;
+  DELETE FROM archive_health WHERE name IN ('archive_id','archive_owner','first_account');`;
 
 const root = new URL('..',import.meta.url);
 const token = () => randomBytes(16).toString('hex');
@@ -73,7 +79,8 @@ test('A: additive upgrade, protected Inbox, legacy restore, restart and verified
   const db = new Database(file);
   try {
     // Recreate the pre-Spaces shape of the archive with both search indexes.
-    db.exec(`DROP TABLE space_routes; DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
+    db.exec(beforeUnified+`
+      DROP TABLE space_routes; DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
       INSERT INTO chats(chat_id,display_name,is_group,folder_rel_path) VALUES('fixture@g.us','Team',1,'Groups/Team');
       INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content)
         VALUES('fixture@g.us','one','2026-12',1797000000,'legacy invoice');
@@ -555,10 +562,10 @@ test('K: ordered group batch fills a failed attachment slot across restart, repe
   } finally {db.close();await app.stop();}
 });
 const fileUrl = (app,id)=>app.url+'/api/spaces/files/'+id;
-async function download(app,id) {
+async function download(app,id,name='Original receipt.pdf') {
   const response = await fetch(fileUrl(app,id));
   assert.equal(response.status,200);
-  assert.match(response.headers.get('content-disposition'),/Original receipt.pdf/);
+  assert.equal(decodeURIComponent(response.headers.get('content-disposition').split("filename*=UTF-8''")[1]),name);
   assert.equal(response.headers.get('content-type'),'application/pdf');
   assert.ok(Buffer.from(await response.arrayBuffer()).equals(pdf),'all PDF bytes preserved');
 }
@@ -566,6 +573,220 @@ async function removeEntry(app,id) {
   const {version} = await readEntry(app,id);
   await app.post({action:'delete-entry',entry_id:id,version,confirm:id});
 }
+
+
+async function find(app,params={}) {
+  const response=await fetch(app.url+'/api/search?'+new URLSearchParams(params));
+  assert.equal(response.status,200);
+  const cursor=response.headers.get('X-Next-Cursor');
+  assert.equal(response.headers.get('X-Has-More'),cursor?'1':'0');
+  const rows=await response.json();
+  assert.ok(rows.every(row=>row.result_type && !('raw_message' in row)));
+  return {rows,cursor};
+}
+
+
+test('H/I/J: upgrade a milestone 4 backup, validate ownership, note conflicts and rebuilt search across restart',async t=>{
+  const dir=await fixture(t), file=filename(dir);
+  const old=await start(dir);
+  await old.stop();
+  const before=new Database(file);
+  const chat_id='legacy@s.whatsapp.net', msg_id='document';
+  let incarnation;
+  try {
+    before.exec(beforeUnified);
+    before.prepare("INSERT INTO chats(chat_id,display_name,folder_rel_path) VALUES(?,'Reader','Chats/Reader')").run(chat_id);
+    incarnation=before.prepare('SELECT incarnation FROM chats WHERE chat_id=?').pluck().get(chat_id);
+    before.prepare(`INSERT INTO messages(chat_id,msg_id,year_month,timestamp,media_category,file_name,raw_message,message_pinned)
+      VALUES(?,?,'2026-08',?,'Documents','short.pdf',?,1)`).run(chat_id,msg_id,stamp,
+        JSON.stringify({documentMessage:{fileName:'Q'.repeat(212)+'OldTail.pdf'}}));
+    before.exec(`INSERT INTO space_entries(id,space_id,kind,text,created_at,pinned) VALUES
+      ('cl','inbox','checklist','OldTitle',1,1),('copy','inbox','snapshot','OldNote',2,0);
+      INSERT INTO checklist_items VALUES('line','cl',0,'OldCompleted',1);
+      INSERT INTO space_sources(entry_id,snapshot) VALUES('copy','{"text":"OldSnapshot","timestamp":1}');`);
+    validator(file);
+  } finally {before.close();}
+  const scope={chat_id,incarnation};
+  const upgraded=await start(dir);
+  let archive;
+  const body='NeverInSearch\\nजाँच <b>literal</b>';
+  try {
+    archive=(await (await fetch(upgraded.url+'/api/chat-context')).json()).scope;
+    const send=(data,header='chat-note',route='chat-note')=>fetch(upgraded.url+'/api/'+route,{
+      method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':header},
+      body:typeof data==='string'?data:JSON.stringify({...scope,action:'save',body,version:null,...data})});
+    const invalid=await send('{"body":"NeverInSearch"');
+    assert.equal(invalid.status,400);
+    assert.doesNotMatch(await invalid.text(),/NeverInSearch/);
+    assert.equal((await send({},'spaces')).status,403);
+    assert.equal((await send({},'chat-note','send-text')).status,403);
+    assert.equal((await send({space_id:'inbox'})).status,400);
+    assert.equal((await send({body:'  '})).status,400);
+    assert.equal((await send({incarnation:'expired'})).status,409);
+    const saved=await send({});
+    assert.equal(saved.status,200);
+    const {note}=await saved.json();
+    assert.equal(note.body,body);
+    assert.equal((await send({body:'stale'})).status,409);
+    assert.equal((await send({action:'delete',version:note.version,confirm:'other',body:undefined})).status,400);
+    assert.equal((await send({action:'delete',version:'stale',confirm:chat_id,body:undefined})).status,409);
+    for (const q of ['OldTitle','OldCompleted','OldTail','OldNote','OldSnapshot'])
+      assert.equal((await find(upgraded,{q})).rows.length,1,q);
+    assert.equal((await find(upgraded,{q:'NeverInSearch'})).rows.length,0);
+    assert.equal((await find(upgraded,{pins:1})).rows.length,2);
+  } finally {await upgraded.stop();}
+  validator(file);
+  const app=await start(dir);
+  try {
+    const context=await (await fetch(app.url+'/api/chat-context')).json();
+    assert.equal(context.scope,archive);
+    const result=await fetch(app.url+'/api/chat-note?'+new URLSearchParams(scope));
+    assert.equal((await result.json()).note.body,body);
+    const [hit]=(await find(app,{q:'OldCompleted'})).rows;
+    assert.equal(hit.items[0].checked,1);
+    assert.equal((await fetch(app.url+hit.link)).status,200);
+  } finally {await app.stop();}
+  const check=new Database(file);
+  try {
+    check.exec("UPDATE chat_notes SET incarnation='orphaned'");
+    validator(file,false);
+    check.prepare('UPDATE chat_notes SET incarnation=?').run(incarnation);
+    check.exec('DROP TRIGGER item_words_insert');
+    validator(file,false);
+  } finally {check.close();}
+});
+
+test('J: typed search seeks both ways across ties, edits, moves and a deleted cursor', async t=>{
+  const dir=await fixture(t), app=await start(dir), db=new Database(filename(dir));
+  try {
+    const other=await app.post({action:'create-space',name:'Other space'});
+    const keys=[];
+    const ms=stamp*1000;
+    db.transaction(()=>{
+      const chat=db.prepare('INSERT INTO chats(chat_id,display_name,is_group,folder_rel_path) VALUES(?,?,?,?)');
+      chat.run('direct','Direct',0,'Chats/Direct');
+      chat.run('team','Group',1,'Groups/Group');
+      const message=db.prepare(`INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content,from_me,message_pinned)
+        VALUES (?,?,'2026-08',?,'ties सपना',?,1)`);
+      const word=db.prepare("INSERT INTO messages_fts(chat_id,msg_id,text_content) VALUES(?,?,'ties सपना')");
+      const insert=db.prepare("INSERT INTO space_entries(id,space_id,text,created_at,pinned) VALUES(?,'inbox','ties सपना',?,1)");
+      for (let i=0;i<93;i++) {
+        const id='k'+(100+i);
+        const chat=i%2?'team':'direct';
+        message.run(chat,id,stamp,i%2);
+        word.run(chat,id);
+        keys.push('message:'+id);
+      }
+      for (let i=0;i<103;i++) {
+        const id='k'+(100+i);
+        insert.run(id,i===0?ms-1:i>100?ms+999:ms);
+        keys.splice(i===0?0:keys.length,0,'space:'+id);
+      }
+    })();
+    const collect=async(params,callback)=>{
+      const rows=[];
+      let cursor;
+      do {
+        const page=await find(app,{...params,...(cursor?{cursor}:{})});
+        if (!cursor && callback) await callback(page.rows);
+        rows.push(...page.rows);
+        cursor=page.cursor;
+        assert.ok(!cursor || page.rows.length===75 && rows.length<500);
+      } while (cursor);
+      assert.equal(rows.length,new Set(rows.map(r=>r.result_key)).size);
+      return rows;
+    };
+    const labels=rows=>rows.map(r=>r.result_type+':'+(r.msg_id || r.id));
+    assert.deepEqual(labels(await collect({scope:'All',q:'ties सप',sort:'oldest'})),keys);
+    assert.deepEqual(labels(await collect({pins:1})),keys.toReversed());
+    assert.equal((await collect({scope:'groups',pins:1})).length,46);
+    assert.equal((await collect({scope:'chats',q:'पना'})).length,47);
+    assert.equal((await collect({scope:'spaces',q:'inbox सपना'})).length,103);
+    assert.equal((await collect({q:'ties',direction:'out'})).length,46);
+    assert.equal((await collect({q:'ties',space_id:'inbox',from_date:'2026-08-15',to_date:'2026-08-15'})).length,103);
+    assert.deepEqual(await collect({pins:1,to_date:'2026-08-14'}),[]);
+    assert.deepEqual(await collect({pins:1,scope:'groups',chat_id:'direct'}),[]);
+    for (const scope of ['chats','groups','spaces','all']) {
+      const options=await (await fetch(app.url+'/api/search-options?scope='+scope)).json();
+      assert.equal(options.length,({chats:1,groups:1,spaces:2,all:4})[scope]);
+      assert.ok(options.every(c=>scope==='all'||scope===(c.space_id?'spaces':c.is_group?'groups':'chats')));
+    }
+    const changed=await collect({pins:1},async page=>{
+      const entry=page.at(-1);
+      assert.equal(entry.result_type,'space');
+      await removeEntry(app,entry.id);
+      await app.post({action:'move-entry',entry_id:'k102',destination:other,version:1});
+      await app.post({action:'update-entry',entry_id:'k101',text:'Corrected',version:1});
+    });
+    assert.deepEqual(labels(changed),keys.toReversed());
+    assert.equal(changed.find(r=>r.id==='k102').space_id,other);
+    assert.equal(changed.find(r=>r.id==='k101').text,'Corrected');
+    assert.equal((await collect({scope:'spaces',q:'ties'})).length,101);
+    const ascending=await collect({q:'ties',sort:'oldest'},async page=>{
+      const last=page.at(-1);
+      assert.equal(last.result_type,'message');
+      db.prepare('DELETE FROM messages WHERE rowid=?').run(last._rowid);
+    });
+    assert.equal(ascending.length,194);
+    for (const qs of ['scope=bad','q=x&cursor=bad','q=x&cursor='+Buffer.from('[2,2,4]').toString('base64url'),
+      'pins=1&chat_id=x&space_id=inbox','scope=spaces&q='+encodeURIComponent('a '.repeat(33))])
+      assert.equal((await fetch(app.url+'/api/search?'+qs)).status,400);
+  } finally { db.close(); await app.stop(); }
+});
+
+test('J: long originals, hidden completed items, Hindi, links, references, snapshots and annotations',async t=>{
+  const dir=await fixture(t),app=await start(dir),db=new Database(filename(dir));
+  try {
+    const {body}=seed(db,dir,false);
+    const name='लेखा-'+('report-'.repeat(28))+'TailMarker.pdf';
+    const raw=JSON.parse(db.prepare('SELECT raw_message FROM messages').pluck().get());
+    raw.documentMessage.fileName=name;
+    raw.documentMessage.contextInfo={quotedMessage:{documentMessage:{fileName:'quoted-never.pdf'}}};
+    db.prepare(`UPDATE messages SET raw_message=?,text_content=?`)
+      .run(JSON.stringify({ephemeralMessage:{message:{documentWithCaptionMessage:{message:raw}}}}),'भीतर https://test.invalid/report');
+    const ref=await app.post(body);
+    const copy=await app.post({...body,independent:true});
+    const id=await app.post({action:'create-checklist',space_id:'inbox',text:'September',items:[{text:'आवश्यक https://list.invalid'}]});
+    const [item]=(await readEntry(app,id)).items;
+    await app.post({action:'check-item',entry_id:id,version:1,item_id:item.id,checked:true});
+    const lookup=async params=>(await find(app,params)).rows;
+    const suffix='ailmark';
+    const all=await lookup({q:suffix});
+    assert.equal(all.length,3);
+    assert.equal(all.find(r=>r.msg_id).document_name,name);
+    assert.ok(all.filter(r=>r.id).every(r=>r.source.file.name===name));
+    assert.equal((await lookup({category:'Documents',q:'लेखा tail'})).length,3);
+    assert.equal((await lookup({category:'SavedFiles',q:suffix})).length,3);
+    assert.equal((await lookup({category:'Links'})).length,4);
+    assert.equal((await lookup({scope:'spaces',q:'भीतर annotation'})).length,2);
+    assert.equal((await lookup({q:'quoted-never'})).length,0);
+    const [check]=await lookup({category:'Checklists',q:'वश्य'});
+    assert.equal(check.id,id); assert.equal(check.items[0].checked,1);
+    const here=async params=>(await app.get('/inbox/entries?'+new URLSearchParams(params))).entries;
+    assert.equal((await here({category:'links'})).length,3);
+    assert.equal((await here({q:suffix})).length,2);
+    assert.equal((await here({q:'आवश्यक'})).length,1);
+    const scope={chat_id:body.chat_id,incarnation:body.incarnation};
+    for (const route of ['messages','chat-matches','recent-media']) {
+      const res=await fetch(app.url+'/api/'+route+'?'+new URLSearchParams({...scope,q:suffix}));
+      assert.equal(res.status,200);
+      const data=await res.json();
+      assert.equal(data.total ?? data.length,1);
+    }
+    db.prepare('UPDATE messages SET raw_message=?,text_content=?').run('{"documentMessage":{"fileName":"renamed.pdf"}}','New caption');
+    assert.deepEqual((await lookup({q:suffix})).map(e=>e.id),[copy]);
+    assert.deepEqual((await lookup({q:'renamed',scope:'spaces'})).map(e=>e.id),[ref]);
+    assert.equal((await lookup({category:'Links'})).length,2);
+    await app.post({action:'update-checklist',entry_id:id,version:2,items:[{id:item.id,text:'new value'}]});
+    assert.deepEqual(await lookup({q:'आवश्यक'}),[]);
+    await until(()=>db.prepare("SELECT 1 FROM space_assets WHERE stage='ready'").get(),'search attachment');
+    db.exec('DELETE FROM messages');
+    assert.deepEqual(await lookup({q:'renamed'}),[]);
+    assert.equal((await lookup({q:'annotation'})).length,2);
+    assert.equal((await lookup({q:suffix}))[0].source.file.name,name);
+    await download(app,copy,name);
+  } finally { db.close(); await app.stop(); }
+});
 
 for (const removal of ['expire','delete']) {
   test('B/E: three intentional group saves share one PDF through source '+removal+' and last-owner cleanup',async t=>{
@@ -588,9 +809,20 @@ for (const removal of ['expire','delete']) {
       const link = (await readEntry(app,a)).link;
       assert.equal((await app.get('/inbox/entries')).count,2);
       assert.equal((await app.get('/'+dest+'/entries')).count,1);
+      const {chat_id,incarnation,msg_id}=body;
+      const pinned=await fetch(app.url+'/api/message-pin',{method:'POST',headers:{'Content-Type':'application/json',
+        'X-Archive-Action':'message-pin'},body:JSON.stringify({chat_id,incarnation,msg_id,pinned:true})});
+      assert.equal(pinned.status,200);
+      await app.post({action:'update-entry',entry_id:c,version:1,pinned:true});
+      const pins=async()=>(await find(app,{pins:1,category:'Documents'})).rows;
+      assert.deepEqual((await pins()).map(r=>r.result_type),['space','message']);
       if (removal === 'expire') assert.equal((await expire()).messages,1);
       else await erase(app);
       await until(()=>!fs.existsSync(remote),'actual source removal');
+      assert.deepEqual((await pins()).map(r=>r.id),[c]);
+      const retained=await fetch(app.url+(await pins())[0].source.file.url);
+      assert.equal(retained.status,200);
+      assert.ok(Buffer.from(await retained.arrayBuffer()).equals(pdf));
       for (const id of [a,b,c]) {
         const e = await readEntry(app,id);
         assert.equal(e.kind,'snapshot');

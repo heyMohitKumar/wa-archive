@@ -1,6 +1,6 @@
 // One bounded page per visited section. Only one list is mounted. An inactive
 // page receives data changes, never DOM updates, avatar work or refill requests.
-window.makeInboxSidebar=function({state,root,avatars,tick,initials,color,time,header,special,inline,toast}){
+window.makeInboxSidebar=function({state,root,avatars,tick,initials,color,time,header,special,inline,toast,drafted}){
  const max=50,views=new Map();
  function page(section){
    if(!views.has(section))views.set(section,{section,filter:'all',rows:new Map(),nodes:new Map(),
@@ -29,6 +29,8 @@ window.makeInboxSidebar=function({state,root,avatars,tick,initials,color,time,he
    node.innerHTML='<span class="avatar"><span></span></span><span class="chat-item-body"><span class="chat-item-top"><span class="pin-indicator" role="img" aria-label="Pinned" hidden></span><span class="chat-item-name"></span><span class="chat-item-time"></span></span><span class="chat-item-bottom"><span class="chat-item-preview"></span><span class="chat-item-badges"><span class="unread-badge" aria-label="Unread messages" hidden></span><span class="mini-badge media" title="Saved files" hidden></span></span></span></span>';
    const q=s=>node.querySelector(s),av=q('.avatar');av.dataset.photo=c.chat_id;av.dataset.generation=c.incarnation;av.style.background=color(c.chat_id);
    const n={node,av,letters:av.firstChild,name:q('.chat-item-name'),pin:q('.pin-indicator'),time:q('.chat-item-time'),preview:q('.chat-item-preview'),badge:q('.unread-badge'),media:q('.mini-badge'),inc:c.incarnation};
+   n.draft=document.createElement('span');n.draft.className='draft-mark';n.draft.textContent='Draft';
+   n.preview.before(n.draft);
    view.nodes.set(c.chat_id,n);if(mounted===view)avatars.header(av);return n;}
  function drop(v,id){const n=v.nodes.get(id);if(n){avatars.unobserve(n.av);n.node.remove();v.nodes.delete(id);}}
  function detach(){
@@ -90,6 +92,7 @@ window.makeInboxSidebar=function({state,root,avatars,tick,initials,color,time,he
    if(list.length)view.empty?.remove();
    let at=host.firstElementChild;
    for(const c of list){const n=nodes.get(c.chat_id)||build(c);
+      n.draft.hidden=!drafted(c);
       if(n.last!==c){
         if(c.is_group){
           if(!n.letters.firstElementChild)n.letters.innerHTML='<svg class="group-placeholder" width="21" height="21" aria-label="Group" role="img"><use href="#group-glyph"/></svg>';
@@ -131,7 +134,7 @@ window.makeInboxSidebar=function({state,root,avatars,tick,initials,color,time,he
    if(mounted&&root.clientHeight)mounted.scroll=root.scrollTop;
  }
  function updateHeader(c){
-   if(state.activeChat?.chat_id===c.chat_id){state.activeChat=c;header();}
+   if(state.activeChat?.chat_id===c.chat_id && state.activeChat.incarnation===c.incarnation){state.activeChat=c;header();}
  }
  function apply(v,c){
    const {rows,starts}=v,had=rows.delete(c.chat_id);

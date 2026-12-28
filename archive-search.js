@@ -28,11 +28,12 @@ export function installSearchIndex(db) {
   `)).immediate();
 }
 
-export function substringFilter(q, params, {chatNames=false, phone=false}={}) {
+export function substringFilter(q, params, {chatNames=false, phone=false, originals=false}={}) {
   const terms = String(q || '').trim().split(/\s+/).filter(Boolean);
   if (!terms.length) return '';
   if (terms.length > 32 || String(q).length > 1024) throw new RangeError('Search is limited to 32 words and 1024 characters.');
   const fields = ['m.text_content','m.file_name','m.sender_name'];
+  if (originals) fields.push('(SELECT text FROM original_names WHERE rowid=m.rowid)');
   if (chatNames) fields.push('c.display_name');
   if (phone) fields.push('c.phone_number');
   const literal = t => '%' + t.replace(/[\\%_]/g,'\\$&') + '%';
@@ -46,6 +47,7 @@ export function substringFilter(q, params, {chatNames=false, phone=false}={}) {
   if (anchor) {
     params.trigram = '"' + Array.from(anchor).slice(0,3).join('').replaceAll('"','""') + '"';
     let candidates = 'SELECT rowid FROM message_substrings WHERE message_substrings MATCH @trigram';
+    if (originals) candidates += ' UNION ALL SELECT rowid FROM original_names WHERE original_names MATCH @trigram';
     if (chatNames) {
       params.chatWord = literal(anchor);
       candidates += ` UNION ALL SELECT msg.rowid FROM chats ch CROSS JOIN messages msg ON msg.chat_id=ch.chat_id
@@ -62,7 +64,8 @@ export function chatMatches(db, chat, q, offset=0) {
   const limit=16384;
   if (!q.trim() || !Number.isSafeInteger(offset) || offset<0) throw new RangeError('Invalid search.');
   const params={chat};
-  const from=`FROM messages m INDEXED BY idx_chat_find WHERE m.chat_id=@chat${substringFilter(q,params)}`;
+  const originals=!!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='original_names'").get();
+  const from=`FROM messages m INDEXED BY idx_chat_find WHERE m.chat_id=@chat${substringFilter(q,params,{originals})}`;
   const keys=db.prepare(`SELECT m.rowid ${from} ORDER BY m.timestamp DESC,m.rowid DESC
     LIMIT @take OFFSET @offset`).pluck().all({...params,take:limit+1,offset});
   const total=offset || keys.length>limit

@@ -106,10 +106,12 @@ export function contentDisposition(type, rawFileName) {
     .trim()
     .replace(/^\.+|\.+$/g, "") || "download";
 
-  const finalName = sliceGraphemes(cleaned, 180) || "download";
-  const extMatch = finalName.match(/(\.[A-Za-z0-9]{1,10})$/);
-  const asciiExt = extMatch ? extMatch[1] : "";
-  const rawStem = asciiExt ? finalName.slice(0, -asciiExt.length) : finalName;
+  const asciiExt = cleaned.match(/\.[A-Za-z0-9]{1,10}$/)?.[0] || "";
+  const stem = cleaned.slice(0,cleaned.length-asciiExt.length);
+  // Keep the original basename within a normal filesystem component. If it
+  // must be shortened for download, keep the extension and the search label.
+  const rawStem = bytePrefix(stem,255-asciiExt.length);
+  const finalName = (rawStem || 'download') + asciiExt;
 
   let asciiStem = rawStem
     .replace(/[^\x20-\x7E]/g, "_")
@@ -161,7 +163,7 @@ export function unwrapRawMessageObject(raw) {
   return cur;
 }
 
-export function extractRawFileName(rawMessage) {
+export function extractRawFileName(rawMessage, full=false) {
   if (!rawMessage) return null;
   let parsed = rawMessage;
   if (typeof rawMessage === "string") {
@@ -193,7 +195,7 @@ export function extractRawFileName(rawMessage) {
     .trim();
 
   if (!cleaned || /^\.+$/.test(cleaned)) return null;
-  return sliceGraphemes(cleaned, 180);
+  return full ? cleaned : sliceGraphemes(cleaned, 180);
 }
 
 function stripArchivePrefix(archiveName) {
@@ -206,7 +208,7 @@ function stripArchivePrefix(archiveName) {
   return `${base}${ext}`;
 }
 
-export function resolveDownloadFileName({ row, relPath, extFromMime = null, dateParts = null }) {
+export function resolveDownloadFileName({ row, relPath, extFromMime = null, dateParts = null, full=false }) {
   const pathExt = path.posix.extname(String(relPath || row?.file_name || "")).toLowerCase();
   const cleanMimeExt = extFromMime ? `.${String(extFromMime).replace(/^\./, "").toLowerCase()}` : "";
   const fallbackExt = /^\.[a-z0-9]{1,10}$/.test(pathExt)
@@ -215,7 +217,7 @@ export function resolveDownloadFileName({ row, relPath, extFromMime = null, date
       ? cleanMimeExt
       : "";
 
-  const orig = extractRawFileName(row?.raw_message);
+  const orig = extractRawFileName(row?.raw_message,full);
   if (orig) {
     const hasExt = /\.[A-Za-z0-9]{1,10}$/.test(orig);
     return hasExt || !fallbackExt ? orig : `${orig}${fallbackExt}`;

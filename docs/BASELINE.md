@@ -41,7 +41,7 @@ The test harnesses already override data, storage, socket and ports for spawned 
 
 ```bash
 bash -n deploy.sh
-for f in *.js public/*.js tests/*.js install/*.cjs; do node --check "$f" || exit 1; done
+for f in *.js public/*.js tests/*.js install/*.cjs tools/*.cjs; do node --check "$f" || exit 1; done
 python3 -B tools/test_code_update.py -v
 env -i PATH="$PATH" LANG=C.UTF-8 TZ=Asia/Kolkata unshare -Urn bash -eu <<'SH'
 ip link set lo up
@@ -57,6 +57,10 @@ SH
 The archive, Drive backups, pairing/session state, raw test logs and deployment scratch files are outside this repository. Recovery and release procedures are in `RELEASE.md`.
 
 ## Private Spaces browser rehearsal
+
+Milestone 5 adds `node tools/test_spaces_ui.cjs --privacy-only` for H and I and `node tools/test_spaces_ui.cjs --search-only` for H and J. Run these inside the isolated loopback shell. The full command runs both. The two Chrome targets share browser storage for conflict tests. Mocked send responses never reach the server. Note sync, search, pins and downloads use the local server. The optional `--screens` flag writes synthetic screenshots to temporary directories. A local Devanagari font is needed for Hindi glyph inspection. Use `FONTCONFIG_FILE` inside the isolated environment for a temporary font configuration if necessary.
+
+Use the Node fixtures for the milestone 4 schema upgrade, note ownership checks, cursor ties, deletion and group expiry with retained files. The fault fixture covers actual contact merge logic, send guards and backup validation with a fake socket and local rclone. Never reuse a real profile, data directory or rclone configuration.
 
 Milestone 4 extends the same two-client rehearsal with synthetic chats, the shared actions menu, the destination picker, batch retries, retained downloads and link checks. Use `node tools/test_spaces_ui.cjs --actions-only` to run only those browser cases in the isolated shell. The full run includes all earlier browser cases. No real WhatsApp session or Drive remote is needed.
 

@@ -1,0 +1,284 @@
+// Run only through test_spaces_ui.cjs in its temporary loopback namespace.
+const assert=require('node:assert/strict');
+const {randomBytes}=require('node:crypto');
+const path=require('node:path');
+const {mkdtempSync,mkdirSync,writeFileSync}=require('node:fs');
+const {setTimeout:delay}=require('node:timers/promises');
+const Database=require('better-sqlite3');
+
+module.exports=async ({url,env,call,evaluate,wait,click,tap,size,value,visible,element,desktop,phone,front})=>{
+  const db=new Database(path.join(env.DATA_DIR,'db','archive.sqlite'),{fileMustExist:true});
+  const screenshots=process.argv.includes('--screens') && mkdtempSync('/tmp/wa-search-');
+  const stamp=Math.floor(Date.now()/1000)-500;
+  const day=new Date((stamp+19800)*1000).toISOString().slice(0,10);
+  const direct='search@s.whatsapp.net',group='search@g.us';
+  const filename='लेखा-'+('financial-'.repeat(19))+'TailMaple.pdf';
+  const pdf=Buffer.from('%PDF-1.7\nMaple attachment\n%%EOF');
+  const input='#global-search-input', scope=s=>'#search-scopes [data-scope="'+s+'"]';
+  const selector='#search-chat-scope',filters='#btn-toggle-search-filters';
+  const change=(sel,v)=>evaluate(`(()=>{const n=${element(sel)};n.value=${JSON.stringify(v)};n.dispatchEvent(new Event('change'))})()`);
+  const one=(key,action)=>'.search-card[data-key*="'+key+'"]'+(action?' [data-result="'+action+'"]':'');
+  const list='#search-results-list',cards='.search-card';
+  const field=sel=>evaluate(element(sel)+'.value');
+  const text=sel=>evaluate(element(sel)+'.innerText');
+  const count=(n,where=list,sel=cards)=>wait('document.querySelectorAll('+JSON.stringify(where+' '+sel)+').length==='+n);
+  const post=async body=>{
+    const r=await fetch(url+'/api/spaces',{method:'POST',headers:{'Content-Type':'application/json',
+      'X-Archive-Action':'spaces','X-Archive-Operation':randomBytes(16).toString('hex')},body:JSON.stringify(body)});
+    assert.equal(r.status,200);
+    return (await r.json()).id;
+  };
+  async function capture(name) {
+    if (!screenshots) return;
+    const file=path.join(screenshots,name+'.png');
+    writeFileSync(file,Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
+    console.log('Captured',file);
+  }
+  async function reload(tab) {
+    await front(tab);
+    await size(tab===phone?320:1280,tab===phone?568:800);
+    await evaluate("history.replaceState(null,'','/');window.oldDocument=true");
+    await call('Page.reload',{ignoreCache:true});
+    await wait("!window.oldDocument && document.readyState==='complete' && document.querySelector('.chat-item')");
+  }
+  async function fits(sel) {
+    assert.ok(await evaluate(`(()=>{const n=${element(sel)},b=n.getBoundingClientRect();
+      return b.left>=-1 && b.right<=innerWidth+1 && n.scrollWidth<=n.clientWidth+1})()`),sel);
+  }
+  const dbPin=(id,type='message')=>db.prepare(type==='message'?'SELECT message_pinned FROM messages WHERE msg_id=?':
+    'SELECT pinned FROM space_entries WHERE id=?').pluck().get(id);
+  try {
+    const project=await post({action:'create-space',name:'Project Atlas'});
+    const target=await post({action:'create-space',name:'Selected pins'});
+    const insert=db.prepare(`INSERT INTO messages(chat_id,msg_id,year_month,timestamp,sender_jid,sender_name,text_content,
+      msg_type,media_category,media_status,mime_type,file_name,media_rel_path,raw_message,message_pinned)
+      VALUES(?,?,?,?,'synthetic','Sam',?,?,?,?,?,?,?,?,?)`);
+    const message=(id,text,category,raw,chat=direct,pinned=1)=>{
+      const ext=category==='Videos'?'mp4':'pdf';
+      const file=category?id+'.'+ext:null;
+      const rel=file?'Chats/Maple/Media/'+category+'/'+file:null;
+      insert.run(chat,id,day.slice(0,7),stamp,text,category?'documentMessage':'conversation',category||null,
+        file?'saved':null,file?(ext==='pdf'?'application/pdf':'video/mp4'):null,file,rel,JSON.stringify(raw||{conversation:text}),pinned);
+      if (file) {
+        for (const base of [env.RCLONE_REMOTE,path.join(env.DATA_DIR,'media_outbox')]) {
+          mkdirSync(path.join(base,path.dirname(rel)),{recursive:true});
+          writeFileSync(path.join(base,rel),pdf);
+        }
+      }
+    };
+    db.transaction(()=>{
+      const add=db.prepare('INSERT INTO chats(chat_id,display_name,is_group,folder_rel_path,last_message_ts) VALUES(?,?,?,?,?)');
+      add.run(direct,'Ivy',0,'Chats/Maple',stamp);
+      add.run(group,'Workshop',1,'Groups/Workshop',stamp);
+      message('searchA','Maple brief https://alpha.invalid/road');
+      message('searchB','Maple group discussion',null,null,group);
+      message('searchPDF','Maple caption','Documents',{documentMessage:{fileName:filename,fileLength:pdf.length}});
+      for(const role of [1,2]) message('pair'+role,'Maple video','Videos',{videoMessage:{
+        seconds:16,width:role*360,height:role*640,contextInfo:{pairedMediaType:role}}});
+      const addEntry=db.prepare("INSERT INTO space_entries(id,space_id,text,created_at) VALUES(?,?,?,?)");
+      for (let i=0;i<103;i++) addEntry.run('atlas'+(i+100),project,'PaginationSeed '+i,stamp*1000);
+      for (let i=0;i<10;i++) message('pg'+i,'PaginationSeed '+i,null,null,direct,0);
+    })();
+    const incarnation=db.prepare('SELECT incarnation FROM chats WHERE chat_id=?').pluck().get(direct);
+    const entry=await post({action:'create-checklist',space_id:project,text:'Maple shopping',items:[{text:'आवश्यक किताबें'}]});
+    const item=db.prepare('SELECT id FROM checklist_items WHERE entry_id=?').pluck().get(entry);
+    await post({action:'check-item',entry_id:entry,version:1,item_id:item,checked:true});
+    await post({action:'update-entry',entry_id:entry,version:2,pinned:true});
+    const file=await post({action:'save-message',space_id:project,chat_id:direct,incarnation,msg_id:'searchPDF',independent:true,note:'Maple private annotation'});
+    await post({action:'update-entry',entry_id:file,version:1,pinned:true});
+    await reload(desktop);
+    await click('.chat-item[data-chat-id="'+direct+'"]');
+    await wait("!document.getElementById('composer-input').readOnly");
+    await value('#composer-input','SecretDeviceOnly');
+    await value(input,'SecretDeviceOnly');
+    await wait(element(list)+".innerText.includes('No matches')");
+    await value(input,'PaginationSeed');
+    await count(75);
+    await click(list+' [data-search-more]');
+    await count(113);
+    assert.equal(await evaluate('new Set([...document.querySelectorAll(".search-card")].map(el=>el.dataset.key)).size'),113);
+    await evaluate(element(list)+'.scrollTop=5000');
+    const y=await evaluate(element(list)+'.scrollTop');
+    await click(one('atlas101','open'));
+    await visible('[data-entry="atlas101"] .highlighted');
+    await click('#space-back-results');
+    await count(113);
+    assert.equal(await evaluate(element(list)+'.scrollTop'),y);
+    await click(filters);
+    await change('#search-sort','oldest');
+    await visible(one('pg0'));
+    assert.ok(await evaluate(element(list+' .search-card')+".dataset.key.includes('pg0')"));
+    await change('#search-sort','newest');
+    await value(input,'Maple');
+    await count(6);
+    await click(scope('chats'));
+    await count(3);
+    await wait(element(selector)+'.querySelector(\'option[value="'+direct+'"]\')');
+    assert.equal(await evaluate(element(selector)+'.querySelector(\'option[value="'+group+'"]\')===null'),true);
+    await change(selector,direct);
+    await change('#search-direction','out');
+    await wait(element(list)+".innerText.includes('No matches')");
+    await click(scope('spaces'));
+    await count(2);
+    assert.ok(await evaluate(element('#search-sender')+'.hidden'));
+    await wait(element(selector)+'.querySelector(\'option[data-space="'+project+'"]\')');
+    await change(selector,'space/'+project);
+    await change('#search-from-date',day);
+    await change('#search-to-date',day);
+    await count(2);
+    await click('[data-search-preset="7d"]');
+    await count(2);
+    await click(scope('groups'));
+    await count(1);
+    assert.ok((await text(list)).includes('Workshop'));
+    await click(scope('all'));
+    await count(6);
+    await click(filters);
+    await click('[data-search-cat="Links"]');
+    await count(1);
+    await visible(one('searchA')+' a[href^="https://alpha.invalid"]');
+    await click('[data-search-cat="All"]');
+    await value(input,'TailMaple');
+    await count(2);
+    assert.equal(await evaluate(element(one('searchPDF')+' .att-doc-title')+'.title'),filename);
+    assert.ok((await text(one(file))).includes(filename));
+    await value(input,'आवश्यक');
+    await count(1);
+    await click(one(entry,'open'));
+    await visible('.highlighted .check-done mark');
+    await click('#space-find');
+    await value('#space-query','PaginationSeed');
+    await wait(element('#space-match')+".textContent==='1 / 100+'");
+    await click('#space-older-match');
+    await visible('[data-entry="atlas201"] .highlighted');
+    await click('#space-newer-match');
+    await visible('[data-entry="atlas202"] .highlighted');
+    await evaluate("document.getElementById('space-query').focus()");
+    await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',windowsVirtualKeyCode:13});
+    await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter'});
+    await visible('[data-entry="atlas201"] .highlighted');
+    await click('#space-history>button:first-child');
+    await visible('[data-entry="atlas102"] .highlighted');
+    await click('#space-newer-match');
+    await visible('[data-entry="atlas103"] .highlighted');
+    await value('#space-query','maple किताबें');
+    await visible('.check-done mark');
+    await fits('#space-search');
+    await capture('space-desktop');
+    await click('#space-back-results');
+    assert.equal(await field(input),'आवश्यक');
+    await value(input,'Maple');
+    await count(6);
+    await click('#all-pins');
+    await count(6);
+    await visible(one('searchB','select'));
+    assert.equal(await evaluate('document.querySelectorAll(".search-card video").length'),1);
+    await capture('pins-desktop');
+    console.log('PASS J desktop scopes, source, sender, dates, presets, links, sort, typed paging, Hindi, original suffix, collapsed matches and return scroll');
+
+    await click(one('searchB','open'));
+    await visible('#msg-searchB');
+    assert.equal(await field('#composer-input'),'');
+    await click('#back-results');
+    await click(one('searchA','open'));
+    await visible('#msg-searchA');
+    await wait(element('#composer-input')+".value==='SecretDeviceOnly'");
+    await click('#back-results');
+    console.log('PASS H search never returns a draft and navigating group and chat results restores only the matching draft');
+
+    await reload(phone);
+    await value(input,'Maple');
+    await tap('#all-pins');
+    await count(6,'#chat-list');
+    await fits('#search-scopes');
+    await fits('.search-row');
+    await fits('#chat-list');
+    await capture('pins-phone');
+    await tap(scope('chats'));
+    await count(3,'#chat-list');
+    await tap(filters);
+    await wait(element(selector)+'.querySelector(\'option[value="'+direct+'"]\')');
+    await change(selector,direct);
+    await count(3,'#chat-list');
+    await tap(filters);
+    await tap(scope('groups'));
+    await count(1,'#chat-list');
+    await tap(one('searchB','open'));
+    await visible('#msg-searchB .pin-mark');
+    await tap('#btn-mobile-back');
+    await visible(one('searchB','unpin'));
+    await front(desktop);
+    await click(one('searchB','unpin'));
+    await count(5);
+    assert.equal(dbPin('searchB'),0);
+    await front(phone);
+    await count(0,'#chat-list');
+    await wait("!document.querySelector('#msg-searchB .pin-mark')");
+    await tap('#all-pins');
+    await count(1,'#chat-list');
+    await tap(one('searchB','open'));
+    await tap('#msg-searchB .message-actions');
+    await tap('#item-actions [data-action="pin"]');
+    await visible('#msg-searchB .pin-mark');
+    await tap('#btn-mobile-back');
+    await tap(scope('spaces'));
+    await count(2,'#chat-list');
+    await tap(filters);
+    assert.ok(await evaluate(element('#search-sender')+'.hidden'));
+    await fits('#adv-search-panel');
+    await tap(filters);
+    await tap('.mobile-search-tools [data-search-cat="Checklists"]');
+    await count(1,'#chat-list');
+    await tap(one(entry,'open'));
+    await visible('[data-entry="'+entry+'"] .highlighted');
+    await tap('#space-find');
+    await value('#space-query','आवश्यक');
+    await visible('.check-done mark');
+    await fits('#space-search');
+    await capture('space-phone');
+    await tap('#space-back');
+    await visible(one(entry,'unpin'));
+    await tap(one(entry,'unpin'));
+    await wait('!document.querySelector('+JSON.stringify(one(entry,'unpin'))+')');
+    assert.equal(dbPin(entry,'space'),0);
+    await front(desktop);
+    await count(5);
+    await visible(one('searchB'));
+    await wait('!document.querySelector('+JSON.stringify(one(entry))+')');
+    await click(one('pair1','unpin'));
+    await count(4);
+    assert.equal(dbPin('pair1')+dbPin('pair2'),0);
+    console.log('PASS J 320px filters and original navigation, two-client pin and unpin sync, Space unpin, one paired video and both wire pins removed');
+
+    await evaluate("window.downloads=[];HTMLAnchorElement.prototype.click=function(){downloads.push(this.href)}");
+    await click(one(file,'select'));
+    await click('#search-selection [data-result="download"]');
+    await click(one('searchPDF','select'));
+    await click('#search-selection [data-result="download"]');
+    const downloads=await evaluate('downloads');
+    assert.equal(downloads[0],url+'/api/spaces/files/'+file);
+    assert.ok(Buffer.from(await (await fetch(downloads[0])).arrayBuffer()).equals(pdf));
+    const zip=await fetch(downloads[1]);
+    assert.equal(zip.status,200);
+    const bytes=Buffer.from(await zip.arrayBuffer());
+    assert.equal(bytes.readUInt16LE(bytes.length-12),2);
+    assert.notEqual(bytes.indexOf(pdf),bytes.lastIndexOf(pdf));
+    const wrong=new URL(downloads[1]);
+    const keys=JSON.parse(wrong.searchParams.get('items'));
+    keys[1][1]='stale';
+    wrong.searchParams.set('items',JSON.stringify(keys));
+    assert.equal((await fetch(wrong)).status,404);
+    await click('#search-selection [data-result="cancel"]');
+    for(const id of [file,'searchA','searchB']) await click(one(id,'select'));
+    await click('#search-selection [data-result="batch"]');
+    await visible('#destination-group');
+    assert.equal(await evaluate(element('#destination-copy')+'.checked'),false);
+    await click('#destination-list input[value="'+target+'"]');
+    await click('#destination-confirm');
+    await wait('!document.querySelector("#destination-dialog").open');
+    const actual=db.prepare("SELECT kind,text FROM space_entries WHERE space_id=? ORDER BY kind").all(target);
+    assert.deepEqual(actual.map(e=>e.kind),['reference','snapshot','snapshot']);
+    assert.ok(actual.some(r=>r.text==='Maple private annotation'));
+    console.log('PASS J mixed selection, single download and mixed ZIP bytes, stale key rejection and private Save/Copy preserving direct and group rules');
+  } finally {db.close();}
+};

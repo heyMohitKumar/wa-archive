@@ -1,0 +1,39 @@
+/* Use the same paper, ink and action colours as Chat Info. */
+#private-note-shortcut {color:var(--accent);flex:none;}
+#private-note-shortcut[hidden],#private-note [hidden],#draft-status [hidden],
+.draft-mark[hidden] {display:none;}
+#private-note-row {display:flex;align-items:center;justify-content:space-between;gap:12px;}
+#private-note-row h4,#private-note h2,#private-note p {margin:0;}
+#private-note-open {color:var(--accent);font-weight:600;min-height:36px;}
+#private-note {
+  margin:auto;inset:0;width:min(29rem,calc(100vw - 24px));padding:16px 18px;
+  max-height:calc(var(--wa-height,100dvh) - 24px);overflow:auto;
+}
+#private-note header,#private-note footer {display:flex;align-items:center;gap:12px;}
+#private-note h2 {flex:1;font-size:17px;}
+#private-note-chat,#private-note-time {display:block;overflow-wrap:anywhere;}
+#private-note-time {color:var(--text-secondary);margin-top:3px;}
+#private-note-input,#private-note-body {
+  margin-top:16px;width:100%;font:inherit;line-height:1.55;white-space:pre-wrap;
+  overflow-wrap:anywhere;overflow:auto;max-height:42dvh;
+}
+#private-note-input {background:var(--bg-input);color:inherit;border-radius:10px;border:1px solid var(--border-strong);padding:10px;}
+#private-note-status:not(:empty) {color:var(--text-secondary);margin-top:14px;}
+#private-note footer {justify-content:flex-end;margin-top:16px;}
+#private-note footer button {min-height:40px;}
+#private-note-remove {color:var(--danger);margin-right:auto;}
+#private-note-primary.destructive {background:#b83232;}
+#draft-status:not([hidden]) {
+  display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;font-size:12px;
+  color:var(--text-secondary);padding:0 3px;
+}
+#draft-message {flex:1 1 8rem;}
+#draft-status button {color:var(--accent);min-height:27px;font-weight:600;}
+#draft-status #draft-discard {color:var(--text-secondary);}
+.draft-mark {font-size:12px;font-weight:650;color:var(--accent);flex:none;}
+#draft-status.warning {color:var(--amber);}
+@media (max-width:820px) {
+  #private-note-input {font-size:16px;}
+  #draft-status button {min-height:32px;}
+  #private-note-shortcut {width:31px;}
+}

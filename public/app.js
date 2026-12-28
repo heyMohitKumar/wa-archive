@@ -21,6 +21,9 @@
     highlightedMsgId: null,
 
     globalQuery: "",
+    scope: "all",
+    pins: false,
+    searchSpaceId: "",
     searchCategory: "All",
     searchChatId: "",
     searchDirection: "all",
@@ -72,7 +75,7 @@
     spacesUI.open(id);
   }});
   const liveUI = window.archiveConversation({state,isMobile,actions,toast:showToast,onCanonical:adoptChat,onReceiptUpdate:refreshOpenMessageInfo});
-  const spacesUI = window.archiveSpaces({isMobile,actions,toast:showToast,copy:copyToClipboard,
+  const spacesUI = window.archiveSpaces({isMobile,actions,highlightMatches,backToResults,toast:showToast,copy:copyToClipboard,
     openOriginal:async (origin,current)=>{
       const chat=await byId(origin.chat_id);
       if (!current()) return;
@@ -99,7 +102,10 @@
     open:async target=>{const r=await fetch('/api/notification-chat?'+new URLSearchParams(target));if(!r.ok){showToast('That notification is no longer available.');return;}const c=await r.json();
       if (!$("status-modal").classList.contains("hidden")) closeStatusModal();
       for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();closeLightbox();for(const modal of document.querySelectorAll('.modal-overlay:not(.hidden)'))modal.classList.add('hidden');toggleInspector(false);resetAllSearchInputs(false);await selectChat(c);}});
-  const sidebar=window.makeInboxSidebar({state,root:chatListEl,avatars:archiveUI,tick:liveUI.tick,initials:avatarInitials,color:avatarBg,time:formatShortListTime,header:renderActiveChatHeader,special:()=>isMobile()&&isSearchActive(),inline:renderMobileInlineSearch,toast:showToast});
+  const notes=window.archiveChatNotes({state,toast:showToast});
+  const drafts=window.archiveDrafts({state,toast:showToast,redraw:()=>sidebar.paint(),resize:autoResizeComposerInput,
+    renderFiles:renderStagedFiles,renderReply:renderComposerReply,token:actions.operation});
+  const sidebar=window.makeInboxSidebar({state,root:chatListEl,avatars:archiveUI,tick:liveUI.tick,initials:avatarInitials,color:avatarBg,time:formatShortListTime,header:renderActiveChatHeader,special:()=>isMobile()&&isSearchActive(),inline:()=>search.render(),toast:showToast,drafted:drafts.marked});
 
   // --- UTILITIES ---
   function escapeHtml(str) {
@@ -318,7 +324,7 @@
   }
 
   window.addEventListener("popstate", () => {
-    if (actions.back()) return;
+    if (actions.back() || notes.back()) return;
     if (leavingStatus) { leavingStatus = false; return; }
     const infoDlg = $("message-info-dialog");
     if (infoDlg?.open) {
@@ -357,13 +363,14 @@
     }
     if (isMobile() && appEl.getAttribute("data-mobile-pane") === "chat") {
       if (state.primaryMode === "vault") returnToList();
+      else if (state.inspectingResult) backToResults();
       else setMobilePane("sidebar", false);
     }
   });
 
   function hasActiveAdvancedFilters() {
     return Boolean(
-      state.searchChatId ||
+      state.pins || state.scope!=="all" || state.searchSpaceId || state.searchChatId ||
       state.searchDirection !== "all" ||
       state.searchFromDate ||
       state.searchToDate ||
@@ -476,34 +483,6 @@
   const optionSeq={};async function optionsFor(select,input,selected){const v=optionSeq[select]=(optionSeq[select]||0)+1,el=$(select),old=el.selectedOptions[0],all=select==='bulk-chat-select'?'ALL':'';
     try{const rows=await(await fetch('/api/chat-options?q='+encodeURIComponent($(input).value))).json();if(optionSeq[select]!==v)return;const opts=[new Option('All chats and groups',all),...rows.map(c=>new Option((c.is_group?'👥 ':'')+c.display_name,c.chat_id))];if(selected&&selected!==all&&!opts.some(o=>o.value===selected))opts.push(new Option(old?.value===selected?old.textContent:state.activeChat?.chat_id===selected?state.activeChat.display_name:selected,selected));el.replaceChildren(...opts);el.value=selected||all;}catch{} }
 
-  function renderMobileInlineSearch() {
-    const results = displayRows(state.searchResults || []);
-    const catPills = ["All", "SavedFiles", "Documents", "Photos", "AudioAll", "Videos", "TextOnly"]
-      .map((cat) => {
-        const labels = { All: "All", SavedFiles: "Files", Documents: "Docs", Photos: "Photos", AudioAll: "Audio", Videos: "Videos", TextOnly: "Text" };
-        return `<button type="button" class="chip ${state.searchCategory === cat ? "active" : ""}" data-inline-search-cat="${cat}">${labels[cat]}</button>`;
-      })
-      .join("");
-
-    let bodyHtml = "";
-    if (state.searchLoading) {
-      bodyHtml = `<div style="padding:26px;text-align:center;color:var(--text-muted)">Searching archive...</div>`;
-    } else if (results.length === 0) {
-      bodyHtml = `<div style="padding:26px;text-align:center;color:var(--text-muted)">No matches found for current search &amp; filters.</div>`;
-    } else {
-      bodyHtml = results.map((m) => renderSearchCardHtml(m)).join("") + moreResultsButton();
-    }
-
-    chatListEl.innerHTML = `
-      <div class="filter-strip" style="position:sticky;top:0;z-index:3">${catPills}</div>
-      <div style="padding:10px 10px 24px">
-        ${state.searchChatId ? `<p class="stage-subtitle">In ${escapeHtml($("search-chat-scope").selectedOptions[0]?.textContent || state.searchChatId)}</p>` : ""}
-        ${bodyHtml}
-      </div>
-    `;
-    watchPreviews(chatListEl);
-  }
-
   // --- SELECTING A CHAT & LOADING MESSAGES ---
   function focusComposerOnDesktop() {
     if (isMobile()) return;
@@ -552,10 +531,10 @@
     banner.classList.remove("hidden");
   }
 
-  let closedComposer = null;
   function closeDesktopChat(switching = false) {
     const row = !switching && chatListEl.querySelector('.chat-item.active');
-    closedComposer = state.activeChat;
+    drafts.select(null);
+    notes.select(null);
     ++openRequest; ++timelineVersion;
     state.activeChat = state.activeChatDetails = null;
     state.inspectingResult=false;
@@ -579,8 +558,6 @@
       ? state.chats.find((c) => c.chat_id === chatOrId)||await byId(chatOrId)
       : chatOrId;
     if (!chat||epoch!==eraseVersion||request!==openRequest) return;
-    const resumeComposer = closedComposer?.chat_id===chat.chat_id && closedComposer.incarnation===chat.incarnation;
-    closedComposer = null;
 
     // A search result, Vault jump or notification can belong to either
     // section. Keep both sections' filters and the global result set intact.
@@ -600,16 +577,12 @@
       state.activeChatDetails=null;
       $('inspector-body').replaceChildren();
       $('month-jump-select').replaceChildren(new Option('Latest',''));
-      if (!resumeComposer) $("composer-input").value='';
-      autoResizeComposerInput();
       $("conversation-tools").open=false;
     }
     state.activeChat = chat;
     state.chatCategory = "All";
     state.inChatQuery = "";
     state.selectedMonth = "";
-    clearComposerReply();
-    if (!resumeComposer) clearStagedFiles();
     $("inchat-search-input").value = "";
     $("inchat-search-bar").classList.add("hidden");
     $("btn-toggle-inchat-search").classList.remove("active");
@@ -621,7 +594,7 @@
     setMobilePane("chat", true);
     renderActiveChatHeader();
     sidebar.paint();
-    if (resumeComposer) autoResizeComposerInput();
+    drafts.select(chat).then(()=>{if (request===openRequest) autoResizeComposerInput();});
     liveUI.refresh();
     requestAnimationFrame(() => focusComposerOnDesktop());
 
@@ -633,6 +606,7 @@
 
   function renderActiveChatHeader() {
     const c = state.activeChat;
+    notes.select(c);
     if (!c) return;
     const av = $("active-chat-avatar");
     const gen = c.incarnation || "";
@@ -1357,6 +1331,7 @@
   const pendingPins=new Set();
   function applyMessagePin({chat_id,incarnation,msg_id,hd,pinned}) {
     recentPages.delete(chat_id);
+    search.changed();
     if (state.activeChat?.chat_id!==chat_id || state.activeChat.incarnation!==incarnation) return;
     const affected=m=>m.msg_id===msg_id || m.msg_id===hd;
     for (const page of matchRun?.pages||[]) {
@@ -1381,10 +1356,15 @@
   }
   async function toggleMessagePin(id) {
     const chat=state.activeChat,m=state.messages.find(m=>m.msg_id===id);
-    if (!chat || !m || pendingPins.has(m)) return;
+    if (!chat || !m) return;
+    return setPin(chat,m,displayRows(state.messages).find(row=>row.msg_id===id)?.videoChild);
+  }
+  async function setPin(chat,m,child) {
+    if (pendingPins.has(m)) return;
+    const id=m.msg_id;
     const request={chat_id:chat.chat_id,incarnation:chat.incarnation,msg_id:id,pinned:!m.message_pinned};
     if (m.media_category==='Videos') {
-      const hd=m.video_pair ? m : displayRows(state.messages).find(row=>row.msg_id===id)?.videoChild;
+      const hd=m.video_pair ? m : child;
       if (hd) {request.hd=hd.msg_id;request.msg_id=hd.video_pair.parent;}
     }
     pendingPins.add(m);
@@ -1966,7 +1946,7 @@
         const fold=s=>s.replace(/[A-Z]/g,c=>c.toLowerCase());
         const tokens=terms.map(fold);
         run.keys=state.messages.filter(m=>{
-          const fields=[m.text_content,m.file_name,m.sender_name].map(v=>fold(v||''));
+          const fields=[m.text_content,m.file_name,m.document_name,m.sender_name].map(v=>fold(v||''));
           return tokens.every(token=>fields.some(value=>value.includes(token)));
         }).map(m=>m._rowid).reverse();
         run.offset=0;run.total=run.keys.length;
@@ -2021,176 +2001,45 @@
   }
 
   // --- GLOBAL SEARCH & ADVANCED FILTERS ---
-  let searchDebounce = null;
-  let searchVersion = 0;
-
-  function updateSearchFilterIndicator() {
-    const active = hasActiveAdvancedFilters();
-    $("search-filter-dot").classList.toggle("hidden", !active);
-    $("btn-toggle-search-filters").classList.toggle("active", state.advSearchOpen || active);
-  }
-
-  function resetAllSearchInputs(shouldReload = true) {
-    ++searchVersion;
-    clearTimeout(searchDebounce);
-    state.inspectingResult = state.searchMore = false;
-    $("scope-lookup").value = "";
-    optionSeq["search-chat-scope"] = (optionSeq["search-chat-scope"] || 0) + 1;
-    state.globalQuery = "";
-    state.searchCategory = "All";
-    state.searchChatId = "";
-    state.searchDirection = "all";
-    state.searchFromDate = "";
-    state.searchToDate = "";
-    state.searchSort = "newest";
-    state.searchResults = null;
-    state.searchLoading = false;
-
-    $("global-search-input").value = "";
-    $("btn-clear-global-search").classList.add("hidden");
-    $("search-kbd-hint").classList.remove("hidden");
-    $("search-chat-scope").value = "";
-    $("search-direction").value = "all";
-    $("search-from-date").value = "";
-    $("search-to-date").value = "";
-    $("search-sort").value = "newest";
-    document.querySelectorAll("#search-category-strip .chip").forEach((c) => {
-      c.classList.toggle("active", c.dataset.searchCat === "All");
-    });
-    document.querySelectorAll("[data-search-preset]").forEach((c) => c.classList.remove("active"));
-    updateSearchFilterIndicator();
-
-    if (shouldReload) {
-      renderSidebarList();
-      updateMainStageVisibility();
-    }
-  }
-
-  function triggerGlobalSearch(append = false) {
-    const epoch=eraseVersion, namesAtStart=nameRevision;
-    clearTimeout(searchDebounce);
-    const reqVersion = ++searchVersion;
-    if (!append) {
-      state.inspectingResult = state.searchMore = false;
-      if (state.primaryMode === "vault") setSection("chats");
-    }
-    updateSearchFilterIndicator();
-    if (!isSearchActive()) {
-      state.searchResults = null;
-      state.searchLoading = false;
-      renderSidebarList();
-      updateMainStageVisibility();
-      return;
-    }
-
-    const q = state.globalQuery.trim();
-    state.searchLoading = true;
-    if (append) {
-      document.querySelectorAll("[data-search-more]").forEach(b => {b.disabled=true;b.textContent="Loading…";});
-    } else if (isMobile()) {
-      renderSidebarList();
-    } else {
-      updateMainStageVisibility();
-      $("search-results-list").innerHTML = `<div style="padding:32px;text-align:center;color:var(--text-muted)">Searching archive...</div>`;
-    }
-
-    searchDebounce = setTimeout(async () => {
-      try {
-        const params = new URLSearchParams({
-          q,
-          category: state.searchCategory,
-          direction: state.searchDirection,
-          sort: state.searchSort
-        });
-        if (state.searchChatId) params.set("chat_id", state.searchChatId);
-        if (state.searchFromDate) params.set("from_date", state.searchFromDate);
-        if (state.searchToDate) params.set("to_date", state.searchToDate);
-
-        const last = append && state.searchResults?.at(-1);
-        if (last) { params.set("cursor_ts",last.timestamp); params.set("cursor_id",last._rowid); }
-        const res = await fetch(`/api/search?${params.toString()}`);
-        const data = await res.json();
-        if(reqVersion!==searchVersion)return;
-        if(epoch!==eraseVersion) {
-          state.searchLoading=false;
-          if(!state.inspectingResult && isSearchActive()) triggerGlobalSearch();
-          return;
-        }
-        if (!res.ok || !Array.isArray(data)) throw Error(data.error || "Search unavailable.");
-        state.searchResults = append ? state.searchResults.concat(data) : data;
-        state.searchMore = res.headers.get("X-Has-More") === "1";
-        if (namesAtStart!==nameRevision) scheduleMetadata();
-        state.searchLoading = false;
-        renderGlobalSearchResults();
-        if (isMobile()) renderSidebarList();
-      } catch (err) {
-        if (reqVersion !== searchVersion) return;
-        state.searchLoading=false;
-        if (!append) state.searchResults=[];
-        renderGlobalSearchResults();
-        if (isMobile()) renderSidebarList();
-        showToast(err.message || "Search unavailable.");
+  const search=window.archiveSearch({
+    state,isMobile,active:isSearchActive,sidebar:renderSidebarList,visibility:updateMainStageVisibility,
+    closeVault:()=>{if (state.primaryMode==='vault') setSection('chats');},
+    actions,spaces:spacesUI,open:openResult,displayRows,renderAttachmentHtml,mediaUrl,formatRichText,
+    highlightMatches,escapeHtml,stamp:t=>escapeHtml(formatFullDate(t)+' · '+formatTime(t)),
+    tick:m=>m.from_me?liveUI.tick(m.wa_status,m.is_group,m.media_category==='Voice Notes',
+      {delivered_at:m.wa_delivered_at,read_at:m.wa_read_at,played_at:m.wa_played_at}):'',
+    changeLabel,watchPreviews,toast:showToast,copy:copyToClipboard,pin:r=>setPin(r,r,r.videoChild),computePresetDates
+  });
+  function resetAllSearchInputs(reload=true) { search.reset(reload); }
+  async function openResult(row,current) {
+    const request=++openRequest;
+    try {
+      if (row.result_type==='space') {
+        const {space,entry}=await actions.api('/entries/'+encodeURIComponent(row.id));
+        if (!current() || request!==openRequest) return;
+        toggleInspector(false);
+        state.inspectingResult=true;
+        setSection('spaces');
+        spacesUI.enter({id:entry.id,space_id:space.id,archived:space.archived,query:state.globalQuery.trim()});
+        liveUI.refresh();
+      } else {
+        const chat=await byId(row.chat_id);
+        if (!current() || request!==openRequest) return;
+        if (!chat || chat.incarnation!==row.incarnation) throw Error();
+        await selectChat(chat,row.msg_id);
       }
-    }, 160);
-  }
-
-  function moreResultsButton() {
-    return state.searchMore ? '<button type="button" class="pagination-btn" data-search-more>Load more matches</button>' : '';
-  }
-
-  function renderSearchCardHtml(m) {
-    const q = state.globalQuery.trim();
-    const attHtml = renderAttachmentHtml(m, q);
-    const textHtml = m.text_content
-      ? `<div class="msg-text" style="margin-top:4px">${formatRichText(m.text_content, q)}</div>`
-      : "";
-    const copyHtml = m.text_content
-      ? `<button type="button" class="att-action-link" data-copy-text="${escapeHtml(m.text_content)}" style="font-size:11px;padding:2px 7px">Copy</button>`
-      : "";
-    return `
-      <div class="search-card">
-        <div class="search-card-head">
-          <button type="button" class="search-jump-btn" data-jump-chat="${escapeHtml(m.chat_id)}" data-jump-msg="${escapeHtml(m.msg_id)}">
-            ${escapeHtml(m.is_group ? "👥 " : "")}${highlightMatches(m.chat_name, q)} — ${highlightMatches(m.from_me ? "Me" : m.sender_name, q)} ↗
-          </button>
-          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
-            ${copyHtml}
-            <span class="chat-item-time">${escapeHtml(formatFullDate(m.timestamp) + " · " + formatTime(m.timestamp))}</span>
-            ${m.from_me?liveUI.tick(m.wa_status,m.is_group,m.media_category==='Voice Notes',{delivered_at:m.wa_delivered_at,read_at:m.wa_read_at,played_at:m.wa_played_at}):''}
-          </div>
-        </div>
-        ${changeLabel(m)}${attHtml}
-        ${textHtml}
-      </div>
-    `;
-  }
-
-  function renderGlobalSearchResults() {
-    const results = displayRows(state.searchResults || []);
-    const q = state.globalQuery.trim();
-    $("search-stage-title").textContent = q ? `Search Results for "${q}"` : "Filtered Archive Messages";
-
-    const filterParts = [`${results.length}${state.searchMore ? "+" : ""} matches`];
-    if (state.searchChatId) {
-      const sc = state.chats.find((c) => c.chat_id === state.searchChatId);
-      filterParts.push(`in ${sc?.display_name || $("search-chat-scope").selectedOptions[0]?.textContent || state.searchChatId}`);
+    } catch {
+      if (current()) {showToast('Result unavailable. Refreshing search.');search.changed();}
     }
-    if (state.searchFromDate || state.searchToDate) {
-      filterParts.push(`${state.searchFromDate || "start"} → ${state.searchToDate || "today"}`);
-    }
-    $("search-stage-subtitle").textContent = filterParts.join(" · ");
-
-    if (results.length === 0) {
-      $("search-results-list").innerHTML = `
-        <div style="padding:48px 20px;text-align:center;color:var(--text-muted);">
-          No messages or attachments matched your search criteria.
-        </div>
-      `;
-      return;
-    }
-
-    $("search-results-list").innerHTML = results.map((m) => renderSearchCardHtml(m)).join("") + moreResultsButton();
-    watchPreviews($("search-results-list"));
+  }
+  function backToResults() {
+    ++openRequest;
+    state.inspectingResult=false;
+    if (state.primaryMode==='spaces') setSection('chats');
+    toggleInspector(false);
+    updateMainStageVisibility();
+    setMobilePane('sidebar');
+    search.restore();
   }
 
   // --- GLOBAL FILES VAULT ---
@@ -2398,7 +2247,7 @@
     if (state.advSearchOpen) {
       state.advSearchOpen = false;
       $("adv-search-panel").classList.add("hidden");
-      updateSearchFilterIndicator();
+      search.controls();
     }
     if (isSearchActive() || state.searchLoading) resetAllSearchInputs(false);
     returnToList(undefined, section);
@@ -2431,6 +2280,7 @@
     }
 
     const summary = d?.summary || { total_messages: c.msg_count || 0, sent_count: 0, received_count: 0 };
+    $("inspector-drawer").querySelector('h3').textContent=c.is_group?'Group Info':'Chat Info';
     const mediaList = d?.mediaBreakdown || [];
     const months = d?.months || [];
 
@@ -2485,6 +2335,10 @@
         </div>
       </div>
 
+      <div class="inspector-section" id="private-note-row">
+        <h4>Private note</h4>
+        <button type="button" id="private-note-open">Open note</button>
+      </div>
       <div class="inspector-section">
         <h4>Identity &amp; Drive Location</h4>
         <div class="kv-row">
@@ -2548,6 +2402,7 @@
       </div>
       <div class="inspector-section"><button class="btn-ghost btn-sm" id="inbox-delete">Delete permanently…</button></div>
     `;
+    notes.paint();
     const inspAv = $("inspector-avatar");
     if (inspAv) archiveUI.header(inspAv);
   }
@@ -3027,24 +2882,27 @@
     if (!msgId) return;
     // On a short phone the search controls share space with the composer.
     if (isMobile() && !$("inchat-search-bar").classList.contains("hidden")) resetMatchSearch();
-    state.replyTarget = {
+    drafts.setReply({
       msg_id: msgId,
       sender_name: senderName || "Message",
       snippet: snippet || ""
-    };
-    $("composer-reply-sender").textContent = `Replying to ${state.replyTarget.sender_name}`;
-    $("composer-reply-snippet").textContent = state.replyTarget.snippet;
-    $("composer-reply-bar").classList.remove("hidden");
+    });
     $("composer-input").focus();
   }
 
+  function renderComposerReply(target) {
+    state.replyTarget=target;
+    $("composer-reply-sender").textContent=target?'Replying to '+(target.sender_name || 'Message'):'';
+    $("composer-reply-snippet").textContent=target?.snippet || '';
+    $("composer-reply-bar").classList.toggle("hidden",!target);
+  }
   function clearComposerReply() {
-    state.replyTarget = null;
-    $("composer-reply-bar").classList.add("hidden");
+    drafts.setReply(null);
   }
 
   function stageFilesForComposer(fileList) {
-    if (!fileList || fileList.length === 0) return;
+    if (!fileList || fileList.length === 0 || !drafts.ready()) return;
+    const previous=state.stagedFiles.length;
     const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
@@ -3074,7 +2932,7 @@
       });
     }
 
-    renderStagedFiles();
+    drafts.files(state.stagedFiles.length-previous);
     $("composer-input").focus();
   }
 
@@ -3085,7 +2943,7 @@
         URL.revokeObjectURL(state.stagedFiles[idx].previewUrl);
       }
       state.stagedFiles.splice(idx, 1);
-      renderStagedFiles();
+      drafts.files();
     }
   }
 
@@ -3096,7 +2954,7 @@
     state.stagedFiles = [];
     $("composer-file-input").value = "";
     $("chk-send-as-doc").checked = false;
-    renderStagedFiles();
+    drafts.files();
   }
 
   function renderStagedFiles() {
@@ -3146,6 +3004,7 @@
       const res=await fetch(url,{...init,headers:{...init.headers,'X-Archive-Operation':key}});
       const out=await res.json();
       if(!res.ok||out.error)throw Object.assign(Error(out.error||'Send not confirmed.'),{reported:true});
+      if(out.ok!==true || !out.msg_id)throw Error('Send not confirmed.');
       if(out.archivePending)showToast('WhatsApp accepted the message. Archive pending. Do not resend.');
       return out;
     }catch(e){
@@ -3155,62 +3014,30 @@
   }
   async function sendOutboundFromComposer() {
     if (state.sendingOutbound || !state.activeChat) return;
-    const textVal = $("composer-input").value.trim();
-    const files = [...state.stagedFiles];
-    const replyToId = state.replyTarget?.msg_id || "";
-    const sendAsDoc = $("chk-send-as-doc").checked;
-
-    if (!textVal && files.length === 0) return;
-
     setSendingUI(true);
-    const targetChatId = state.activeChat.chat_id;
-    const targetInstance = state.activeChat.incarnation;
-
+    let batch,failure;
     try {
-      if (files.length === 0) {
-        await submitOnce("/api/send-text", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            chat_id: targetChatId,
-            text: textVal,
-            reply_to_id: replyToId || undefined
-          })
-        });
-      } else {
-        for (let i = 0; i < files.length; i++) {
-          const item = files[i];
-          const params = new URLSearchParams({
-            chat_id: targetChatId,
-            file_name: item.name,
-            send_as: sendAsDoc ? "document" : "auto"
-          });
-          if (i === 0 && textVal) params.set("caption", textVal);
-          if (i === 0 && replyToId) params.set("reply_to_id", replyToId);
-
-          await submitOnce(`/api/send-media?${params.toString()}`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/octet-stream",
-              "X-File-Mime": item.file.type || "application/octet-stream"
-            },
-            body: item.file
-          });
-          if((state.activeChat||closedComposer)?.incarnation===targetInstance){
-            removeStagedFile(item.id);
-            if(i===0&&$("composer-input").value.trim()===textVal)$("composer-input").value='';
-            if(state.replyTarget?.msg_id===replyToId)clearComposerReply();
-          }
-        }
+      batch=await drafts.begin();
+      if (!batch) return;
+      const {chat_id,incarnation,archive,text,files,reply,asDoc}=batch;
+      const target={chat_id,incarnation,archive};
+      if (!files.length) {
+        await submitOnce('/api/send-text',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({...target,text,reply_to_id:reply || undefined})});
+        drafts.confirmed(batch,0);
       }
-
-      if ((state.activeChat || closedComposer)?.incarnation !== targetInstance) return;
-      if($("composer-input").value.trim()===textVal)$("composer-input").value = "";
-      autoResizeComposerInput();
-      if(state.replyTarget?.msg_id===replyToId)clearComposerReply();
-      if(!state.stagedFiles.length)clearStagedFiles();
-      if (!state.activeChat) return;
-
+      for (const [i,item] of files.entries()) {
+        // A removed file, changed account or retired chat cancels the rest.
+        if (batch.d.dead || !batch.d.files.includes(item)) throw Error('Attachment batch stopped. Review the remaining draft.');
+        const params=new URLSearchParams({...target,file_name:item.name,send_as:asDoc?'document':'auto'});
+        if (!i && text) params.set('caption',text);
+        if (!i && reply) params.set('reply_to_id',reply);
+        await submitOnce('/api/send-media?'+params,{method:'POST',headers:{
+          'Content-Type':'application/octet-stream','X-File-Mime':item.file.type || 'application/octet-stream'
+        },body:item.file});
+        drafts.confirmed(batch,i);
+      }
+      if (state.activeChat?.incarnation!==incarnation || state.primaryMode!=='chats' || chatStageEl.classList.contains('hidden')) return;
       resetMatchSearch();
       // Switch to latest messages view so user sees their sent message immediately
       state.selectedMonth = "";
@@ -3222,11 +3049,13 @@
       renderMonthFilterBanner();
 
       await loadMessages({ yearMonth: "" });
-      loadChatDetails(targetChatId);
-      focusComposerOnDesktop();
+      loadChatDetails(chat_id);
+      if (state.activeChat?.incarnation===incarnation) focusComposerOnDesktop();
     } catch (err) {
+      failure=err;
       showToast(err.message || "Could not send WhatsApp message");
     } finally {
+      drafts.finish(batch,failure);
       setSendingUI(false);
     }
   }
@@ -3434,7 +3263,7 @@
       button.addEventListener("click", () => navigate(button.dataset.section));
     }
 
-    $("btn-mobile-back").addEventListener("click", () => setMobilePane("sidebar", false));
+    $("btn-mobile-back").addEventListener("click", () => state.inspectingResult ? backToResults() : setMobilePane("sidebar", false));
     $("btn-vault-back").addEventListener("click", () => returnToList());
     $("btn-search-back").addEventListener("click", () => {
       $("btn-close-search").click();
@@ -3450,23 +3279,6 @@
 
     // Chat list & inline mobile search delegation
     chatListEl.addEventListener("click", (e) => {
-      const catChip = e.target.closest("[data-inline-search-cat]");
-      if (catChip) {
-        state.searchCategory = catChip.dataset.inlineSearchCat;
-        triggerGlobalSearch();
-        return;
-      }
-      const jumpBtn = e.target.closest("[data-jump-chat]");
-      if (jumpBtn) {
-        state.resultScroll = chatListEl.scrollTop;
-        selectChat(jumpBtn.dataset.jumpChat, jumpBtn.dataset.jumpMsg || null);
-        return;
-      }
-      const copyBtn = e.target.closest("[data-copy-text]");
-      if (copyBtn) {
-        copyToClipboard(copyBtn.dataset.copyText, "Copied message text");
-        return;
-      }
       const lb = e.target.closest("[data-lightbox-path]");
       if (lb) {
         openLightbox(lb.dataset.lightboxPath, lb.dataset.lightboxTitle, lb.dataset.lightboxSub, lb.dataset.lightboxDrive);
@@ -3490,79 +3302,6 @@
 
     // Global Search input & Advanced Filters
     const gInput = $("global-search-input");
-    gInput.addEventListener("input", () => {
-      state.globalQuery = gInput.value;
-      const hasVal = Boolean(gInput.value.trim());
-      $("btn-clear-global-search").classList.toggle("hidden", !hasVal);
-      $("search-kbd-hint").classList.toggle("hidden", hasVal);
-      triggerGlobalSearch();
-    });
-
-    $("btn-toggle-search-filters").addEventListener("click", () => {
-      state.advSearchOpen = !state.advSearchOpen;
-      $("adv-search-panel").classList.toggle("hidden", !state.advSearchOpen);
-      if(state.advSearchOpen)optionsFor('search-chat-scope','scope-lookup',state.searchChatId);
-      updateSearchFilterIndicator();
-    });
-
-    $("search-chat-scope").addEventListener("change", (e) => {
-      state.searchChatId = e.target.value;
-      triggerGlobalSearch();
-    });
-    $("search-direction").addEventListener("change", (e) => {
-      state.searchDirection = e.target.value;
-      triggerGlobalSearch();
-    });
-    $("search-from-date").addEventListener("change", (e) => {
-      state.searchFromDate = e.target.value;
-      document.querySelectorAll("[data-search-preset]").forEach((c) => c.classList.remove("active"));
-      triggerGlobalSearch();
-    });
-    $("search-to-date").addEventListener("change", (e) => {
-      state.searchToDate = e.target.value;
-      document.querySelectorAll("[data-search-preset]").forEach((c) => c.classList.remove("active"));
-      triggerGlobalSearch();
-    });
-    $("search-sort").addEventListener("change", (e) => {
-      state.searchSort = e.target.value;
-      triggerGlobalSearch();
-    });
-
-    $("adv-search-panel").addEventListener("click", (e) => {
-      const presetBtn = e.target.closest("[data-search-preset]");
-      if (!presetBtn) return;
-      const { from, to } = computePresetDates(presetBtn.dataset.searchPreset);
-      state.searchFromDate = from;
-      state.searchToDate = to;
-      $("search-from-date").value = from;
-      $("search-to-date").value = to;
-      document.querySelectorAll("[data-search-preset]").forEach((c) => c.classList.toggle("active", c === presetBtn));
-      triggerGlobalSearch();
-    });
-
-    $("btn-reset-search-filters").addEventListener("click", () => {
-      resetAllSearchInputs(true);
-    });
-
-    $("btn-clear-global-search").addEventListener("click", () => {
-      gInput.value = "";
-      state.globalQuery = "";
-      $("btn-clear-global-search").classList.add("hidden");
-      $("search-kbd-hint").classList.remove("hidden");
-      triggerGlobalSearch();
-    });
-
-    $("btn-close-search").addEventListener("click", () => {
-      resetAllSearchInputs(true);
-    });
-
-    $("search-category-strip").addEventListener("click", (e) => {
-      const chip = e.target.closest("[data-search-cat]");
-      if (!chip) return;
-      state.searchCategory = chip.dataset.searchCat;
-      document.querySelectorAll("#search-category-strip .chip").forEach((c) => c.classList.toggle("active", c === chip));
-      triggerGlobalSearch();
-    });
 
     // Vault filter & delegation
     $("vault-category-strip").addEventListener("click", (e) => {
@@ -3699,15 +3438,7 @@
       if (action) {e.preventDefault();navigateMatch(action);}
     });
     $("btn-close-inchat-search").onclick = () => resetMatchSearch();
-    $("back-results").onclick = () => {
-      state.inspectingResult=false;
-      updateMainStageVisibility();
-      setMobilePane("sidebar");
-      if (isMobile()) chatListEl.scrollTop = state.resultScroll || 0;
-    };
-    document.addEventListener("click",e=>{
-      if(e.target.closest("[data-search-more]") && !state.searchLoading) triggerGlobalSearch(true);
-    });
+    $("back-results").onclick=$('space-back-results').onclick=backToResults;
     $("vault-narrow").ontoggle=()=>{if($("vault-narrow").open)optionsFor("vault-chat","vault-lookup",$("vault-chat").value);};
     for (const id of ["vault-chat","vault-type","vault-from","vault-to"]) $(id).onchange=()=>loadVaultItems(false);
 
@@ -3771,7 +3502,7 @@
     const compInput = $("composer-input");
     compInput.addEventListener("input", autoResizeComposerInput);
     compInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !isMobile()) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isMobile()) {
         e.preventDefault();
         sendOutboundFromComposer();
       }
@@ -3780,7 +3511,7 @@
 
     // Clipboard Paste (Screenshots & Files) anywhere when a chat is active
     window.addEventListener("paste", (e) => {
-      if (actions.opened() || state.primaryMode !== 'chats' || !state.activeChat || chatStageEl.classList.contains("hidden")) return;
+      if (document.querySelector('dialog[open]') || state.primaryMode !== 'chats' || !state.activeChat || !chatStageEl.getClientRects().length) return;
       const dt = e.clipboardData;
       if (!dt) return;
       const pastedFiles = [];
@@ -4169,7 +3900,7 @@
 
     // Keyboard shortcuts
     window.addEventListener("keydown", (e) => {
-      if (actions.opened()) return;
+      if (actions.opened() || $('private-note').open) return;
       if (state.primaryMode === "spaces" && $("status-modal").classList.contains("hidden") && $("lightbox-modal").classList.contains("hidden")) {
         spacesUI.key(e);
         return;
@@ -4234,7 +3965,9 @@
           menu.open = false; menu.querySelector('summary')?.focus(); return;
         }
         if (!$('forward-selection').hidden) { liveUI.clearSelection(); return; }
-        if (state.replyTarget) { clearComposerReply(); return; }
+        if (isSearchActive() && !state.inspectingResult && state.primaryMode==='chats') { resetAllSearchInputs(); return; }
+        if (state.replyTarget && !chatStageEl.classList.contains('hidden')) { clearComposerReply(); return; }
+        if (state.inspectingResult && $('inchat-search-bar').classList.contains('hidden')) { backToResults(); return; }
         if (!isMobile() && state.activeChat && !chatStageEl.classList.contains('hidden')) {
           if (!$('inchat-search-bar').classList.contains('hidden')) { $('btn-close-inchat-search').click(); return; }
           e.preventDefault(); closeDesktopChat(); return;
@@ -4254,10 +3987,11 @@
 
     mobileLayout.addEventListener('change', () => {
       renderSidebarList();
+      if (!isMobile() && isSearchActive()) search.render();
       updateMainStageVisibility();
       inspectorBackdropEl.classList.toggle("hidden", !(state.inspectorOpen && isMobile()));
     });
-    for(const [input,sel] of [['bulk-lookup','bulk-chat-select'],['scope-lookup','search-chat-scope'],['vault-lookup','vault-chat']]){let timer;$(input).oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>optionsFor(sel,input,$(sel).value),180);};}
+    for(const [input,sel] of [['bulk-lookup','bulk-chat-select'],['vault-lookup','vault-chat']]){let timer;$(input).oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>optionsFor(sel,input,$(sel).value),180);};}
   }
 
   // --- REAL-TIME SSE STREAM ---
@@ -4341,21 +4075,28 @@
     if(state.searchResults&&!state.searchLoading) {
       state.searchResults=state.searchResults.filter(retained);
       state.searchResults.forEach(update);
-      renderGlobalSearchResults();
-      if(isMobile()&&isSearchActive()) renderMobileInlineSearch();
+      search.render();
     }
     state.vaultItems=state.vaultItems.filter(retained);
     state.vaultItems.forEach(update);
     if(state.primaryMode==='vault'&&!$('vault-status').textContent)renderVault();
   }
   function changeLabel(m){return m.revoked_at?`<div class="change-label revoked">${escapeHtml(m.revoke_label||'Deleted for everyone')} · archived copy</div>`:m.edited_at?'<div class="change-label">Edited</div>':'';}
-  function adoptChat(old,id){
+  async function adoptChat(old,id,previous){
     recentPages.clear();
-    if(!id||old===id)return;
+    if(!id || old===id)return;
+    const current=state.activeChat;
+    if (previous && current?.chat_id===old && current.incarnation!==previous) return;
     alerts.dismiss(old);
     sidebar.forget(old);
-    if(state.activeChat?.chat_id===old){$('chat-calendar').close();resetMatchSearch();state.activeChat={...state.activeChat,chat_id:id};for(const m of state.messages)if(m.chat_id===old)m.chat_id=id;
-      messagesListEl.dataset.chat=id;archiveUI.merge(old,id);liveUI.remap(old,id);renderActiveChatHeader();loadChatDetails(id);loadMessages({isLiveRefresh:true});}
+    await drafts.refresh();
+    if (state.activeChat?.chat_id===id) notes.refresh();
+    if (current?.chat_id!==old || state.activeChat?.incarnation!==current.incarnation) return;
+    const chat=await byId(id).catch(()=>null);
+    if (!chat || state.activeChat?.incarnation!==current.incarnation) return;
+    archiveUI.merge(old,id);
+    liveUI.remap(old,id);
+    await selectChat(chat);
   }
   let deltaChat='', deltaIds=new Set(),fullDelta=false,deltaBusy=false,deltaTimer=null,eraseVersion=0,openRequest=0;
   function scheduleDeltas(){if(deltaTimer||deltaBusy||timelineRequests||(!deltaIds.size&&!fullDelta))return;deltaTimer=setTimeout(drainDeltas,0);}
@@ -4364,7 +4105,7 @@
     deltaBusy=true;const version=timelineVersion,namesAtStart=nameRevision;
     try{const r=await fetch('/api/message-delta',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:id,ids,previews:true})});if(!r.ok)throw Error();const updates=await r.json();if(state.activeChat?.chat_id!==id)return;if(version!==timelineVersion){for(const m of ids)deltaIds.add(m);return;}
       const bottom=messagesViewportEl.scrollHeight-messagesViewportEl.scrollTop-messagesViewportEl.clientHeight<100,map=new Map(state.messages.map(m=>[m.msg_id,m]));let changed=false;
-      for(const m of updates){liveUI.reconcileRow(m);const category=state.chatCategory,match=category==='All'||category==='Pinned'&&m.message_pinned||category===m.media_category||category==='AudioAll'&&['Voice Notes','Audio'].includes(m.media_category);const monthMatch=!state.selectedMonth||m.year_month===state.selectedMonth;
+      for(const m of updates){liveUI.reconcileRow(m);const category=state.chatCategory,match=category==='All'||category==='Pinned'&&m.message_pinned||category==='Links'&&/https?:\/\/[^\s<>"']+/i.test(m.text_content)||category===m.media_category||category==='AudioAll'&&['Voice Notes','Audio'].includes(m.media_category);const monthMatch=!state.selectedMonth||m.year_month===state.selectedMonth;
         if(!match||!monthMatch){changed=map.delete(m.msg_id)||changed;continue;}if(!map.has(m.msg_id)&&(state.hasNewer||state.viewingHistoricalSlice||state.hasOlder&&m.timestamp<state.messages[0]?.timestamp)){continue;}map.set(m.msg_id,m);changed=true;}
       if(changed){state.messages=[...map.values()].sort((a,b)=>a.timestamp-b.timestamp||a._rowid-b._rowid);if(bottom&&!state.hasNewer&&state.messages.length>500){state.messages=state.messages.slice(-250);state.hasOlder=true;}renderMessages();if(bottom&&!state.hasNewer)messagesViewportEl.scrollTop=messagesViewportEl.scrollHeight;}
     }catch{if(state.activeChat?.chat_id===id&&!state.viewingHistoricalSlice)await loadMessages({isLiveRefresh:true});}finally{if(namesAtStart!==nameRevision)scheduleMetadata();deltaBusy=false;scheduleDeltas();}}
@@ -4378,6 +4119,7 @@
       deletionEvents.add(key);
       if(deletionEvents.size>64)deletionEvents.delete(deletionEvents.values().next().value);
     }
+    drafts.forget({incarnation,chat_id:id});
     const current=state.activeChat?.chat_id===id?state.activeChat:state.chats.find(c=>c.chat_id===id);
     if(incarnation&&current&&current.incarnation!==incarnation)return;
     forgetChat(id);
@@ -4391,24 +4133,29 @@
       $('chat-calendar').close(); resetMatchSearch();releaseTimeline();
     }
     alerts.dismiss(id);
-    if(closedComposer?.chat_id===id){closedComposer=null;$('composer-input').value='';clearStagedFiles();}
-    if(state.activeChat?.chat_id===id){timelineVersion++;state.activeChat=null;state.activeChatDetails=null;state.messages=[];state.selectedMonth='';renderMonthFilterBanner();$('message-info-dialog')?.close();messagesListEl.replaceChildren();$('inspector-body').replaceChildren();toggleInspector(false);clearComposerReply();clearStagedFiles();$('composer-input').value='';$('active-chat-avatar').replaceChildren();$('active-chat-avatar').classList.remove('has-photo');$('active-chat-avatar').removeAttribute('data-photo');$('active-chat-name').textContent='';$('active-chat-meta').textContent='';$('month-jump-select').replaceChildren();$('transcript-modal').classList.add('hidden');$('transcript-modal-content').textContent='';setMobilePane('sidebar');}
-    state.lightboxItems=[];closeLightbox();if(state.searchChatId===id)resetAllSearchInputs(false);if(state.searchResults){state.searchResults=state.searchResults.filter(m=>m.chat_id!==id);renderGlobalSearchResults();if(isMobile()&&isSearchActive())renderMobileInlineSearch();}
+    if(state.activeChat?.chat_id===id){timelineVersion++;state.activeChat=null;state.activeChatDetails=null;state.messages=[];state.selectedMonth='';renderMonthFilterBanner();$('message-info-dialog')?.close();messagesListEl.replaceChildren();$('inspector-body').replaceChildren();toggleInspector(false);drafts.select(null);notes.select(null);$('active-chat-avatar').replaceChildren();$('active-chat-avatar').classList.remove('has-photo');$('active-chat-avatar').removeAttribute('data-photo');$('active-chat-name').textContent='';$('active-chat-meta').textContent='';$('month-jump-select').replaceChildren();$('transcript-modal').classList.add('hidden');$('transcript-modal-content').textContent='';setMobilePane('sidebar');}
+    state.lightboxItems=[];closeLightbox();if(state.searchChatId===id)resetAllSearchInputs(false);if(state.searchResults){state.searchResults=state.searchResults.filter(m=>m.chat_id!==id);search.render();search.changed();}
     state.vaultItems=state.vaultItems.filter(m=>m.chat_id!==id);if(state.primaryMode==='vault')renderVault();for(const sel of ['bulk-chat-select','search-chat-scope','vault-chat','forward-to'])for(const o of Array.from($(sel).options))if(o.value===id)o.remove();$('bulk-download-modal').classList.add('hidden');updateMainStageVisibility();liveUI.refresh();}
-  async function resync(){const old=state.activeChat;await loadChats();await loadStatus();if(old){const id=old.chat_id,c=await byId(id);if(state.activeChat?.chat_id!==id)return;if(!c||c.incarnation!==old.incarnation){forgetChat(id);if(c)sidebar.delta([{row:c}]);return;}state.activeChat=c;renderActiveChatHeader();if(!state.viewingHistoricalSlice)await loadMessages({isLiveRefresh:true});}}
+  async function resync(){const old=state.activeChat;await loadChats();await loadStatus();if(old){const id=old.chat_id,c=await byId(id);if(state.activeChat?.chat_id!==id||state.activeChat?.incarnation!==old.incarnation)return;if(!c||c.incarnation!==old.incarnation){forgetChat(id);if(c)sidebar.delta([{row:c}]);return;}state.activeChat=c;renderActiveChatHeader();if(!state.viewingHistoricalSlice)await loadMessages({isLiveRefresh:true});}}
   function connectSSE() {
     const es = new EventSource("/api/events");
     // Subscribe BEFORE the snapshot, so a message landing during initial load is
     // either in the snapshot or in its overlay. Still permit browsing if SSE is offline.
     const fallback=setTimeout(()=>{loadStatus();loadChats();},1500);
-    es.onopen=()=>{spacesUI.changed();resetPages();sidebar.invalidate();connectedFeed=true;clearTimeout(fallback);resync().catch(()=>{});refreshMatches();if(state.viewingHistoricalSlice||state.searchResults||state.vaultItems.length)scheduleMetadata();};
+    es.onopen=()=>{search.changed();drafts.refresh();notes.refresh();drafts.verify();spacesUI.changed();resetPages();sidebar.invalidate();connectedFeed=true;clearTimeout(fallback);resync().catch(()=>{});refreshMatches();if(state.viewingHistoricalSlice||state.searchResults||state.vaultItems.length)scheduleMetadata();};
     es.onerror=()=>{connectedFeed=false;renderSystemStatus();resetPages();liveUI.disconnect();};
     es.onmessage = (e) => {
       try {
         const payload = JSON.parse(e.data);
-        if(payload.type==='spaces_changed'){spacesUI.changed();return;}
+        if(payload.type==='archive_identity'){drafts.refresh();return;}
+        if(payload.type==='chat_note'){notes.changed(payload);return;}
+        if(['spaces_changed','archive_renamed','chat_merged','chat_deleted'].includes(payload.type)) {
+          spacesUI.changed();
+          search.changed();
+          if (state.advSearchOpen) search.options();
+          if (payload.type==='spaces_changed') return;
+        }
         if(payload.type==='inbox_delta')spacesUI.sourcesChanged(payload.items.map(d=>d.row.chat_id));
-        if(['archive_renamed','chat_merged','chat_deleted'].includes(payload.type))spacesUI.changed();
         if(payload.type==='inbox_receipt'){
           recentPages.delete(payload.chat_id);
           sidebar.receipt(payload);
@@ -4417,12 +4164,14 @@
         if(payload.type==='message_pin'){applyMessagePin(payload);return;}
         if(payload.type==='inbox_delta')for(const d of payload.items){
           recentPages.delete(d.row.chat_id);
+          if (state.replyTarget && state.activeChat?.incarnation===d.row.incarnation &&
+              (d.reload || d.ids.includes(state.replyTarget.msg_id))) drafts.verify();
           if (matchRun?.chat_id===d.row.chat_id && (d.ids.length || d.reload)) refreshMatches();
         }
         if(payload.type==='wa_receipt')recentPages.delete(payload.chat_id);
         if(payload.type==='archive_renamed'&&payload.row){renamedContact(payload.row);return;}
         if(payload.type==='inbox_delta')alerts.delta(payload.items);
-        if(payload.type==='inbox_delta'&&state.primaryMode==='chats'&&isSearchActive()&&!state.inspectingResult&&payload.items.some(item=>item.edited))triggerGlobalSearch();
+        if(payload.type==='inbox_delta') search.delta(payload.items);
         if(liveUI.receive(payload))return;
         if (payload.type === "status" && payload.status) {
           connRevision++;
@@ -4432,7 +4181,7 @@
           liveUI.refresh(true);
           if (!wasOpen && state.status.state === "open") archiveUI.retry();
         } else if (payload.type === "chat_merged") {
-          adoptChat(payload.old_chat_id,payload.new_chat_id);
+          adoptChat(payload.old_chat_id,payload.new_chat_id,payload.previous);
         } else if(payload.type==='chat_deleted'){deleted(payload);}
         else if(payload.type==='cleanup_status'){state.status.cleanupPending=payload.pending;if(!$('status-modal').classList.contains('hidden'))openStatusModal();}
         else if(payload.type==='inbox_delta'){

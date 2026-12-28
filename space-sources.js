@@ -58,30 +58,13 @@ export function validateSources(db, allowLegacy) {
 
 function describe(row) {
   const file = row.media_category ? {
-    name:resolveDownloadFileName({row,relPath:row.media_rel_path,extFromMime:mime.extension(row.mime_type || '')}),
+    name:resolveDownloadFileName({row,relPath:row.media_rel_path,extFromMime:mime.extension(row.mime_type || ''),full:true}),
     mime:row.mime_type || mime.lookup(row.file_name || '') || 'application/octet-stream',
     category:row.media_category
   } : null;
   return {text:row.text_content || '',sender:row.from_me ? 'You' : row.sender_name || row.sender_jid || row.display_name,
     conversation:row.display_name,timestamp:row.timestamp,file};
 }
-
-const liveJoin = `LEFT JOIN chats c ON c.chat_id=s.chat AND c.incarnation=s.instance
-  LEFT JOIN messages m ON m.chat_id=c.chat_id AND m.msg_id=s.message AND m.revoked_at IS NULL`;
-
-export const sourceCategory = `(SELECT CASE WHEN s.snapshot IS NOT NULL
-  THEN json_extract(s.snapshot,'$.file.category') ELSE m.media_category END
-  FROM space_sources s ${liveJoin} WHERE s.entry_id=e.id)`;
-
-// This predicate resolves references at query time. A deleted source contributes
-// no search terms even if cleanup of the retired messages is still in progress.
-export const sourceSearch = `EXISTS(SELECT 1 FROM space_sources s ${liveJoin}
-  WHERE s.entry_id=e.id AND instr(lower(CASE WHEN s.snapshot IS NOT NULL THEN
-    coalesce(json_extract(s.snapshot,'$.text'),'')||' '||coalesce(json_extract(s.snapshot,'$.file.name'),'')
-  WHEN m.msg_id IS NOT NULL THEN coalesce(routed_text(m.text_content,s.hidden_tags),'')||' '||
-    CASE WHEN m.media_category IS NOT NULL THEN coalesce(document_name(m.raw_message,m.media_rel_path,
-      CASE WHEN s.hidden_tags IS NULL THEN m.file_name END,m.mime_type),'') ELSE '' END
-  ELSE '' END),lower(?)))`;
 
 export function spaceSources(db, files, expected) {
   db.function('routed_text',{deterministic:true},routedText);

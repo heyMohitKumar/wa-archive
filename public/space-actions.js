@@ -367,10 +367,15 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   }
 
   function plan(s) {
-    const base = {action:'batch',operation:s.operation,...s.source,items:s.items};
-    if (s.operation === 'delete') return [{key:operation(),body:{...base,confirm:s.source.space_id}}];
-    if (s.operation === 'save') Object.assign(base,{note:note.value,independent:s.group || independent.checked});
-    return [...s.choices.values()].map(space=>({key:operation(),space,body:{...base,destination:space.id}}));
+    const batch=part=>({action:'batch',operation:part.operation,...part.source,items:part.items});
+    if (s.operation === 'delete') return [{key:operation(),body:{...batch(s),confirm:s.source.space_id}}];
+    // A selection in All Pins can span several conversations and spaces.
+    // Each existing source/destination pair has its own durable retry token.
+    return [...s.choices.values()].flatMap(space=>(s.parts || [s]).map(part=>{
+      const body={...batch(part),destination:space.id};
+      if (part.operation==='save') Object.assign(body,{note:note.value,independent:part.group || independent.checked});
+      return {key:operation(),space,body,labels:part.labels};
+    }));
   }
   async function commit() {
     if (!session || busy || submit.disabled) return;
@@ -402,7 +407,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
             if (r.stage === 'capture') s.pending = true;
           } else {
             job.complete = false;
-            const label = s.labels?.[i];
+            const label = job.labels?.[i] || s.labels?.[i];
             errors.push(prefix+'Item '+(i+1)+(label ? ' · '+label.slice(0,54) : '')+' — '+r.error);
           }
         }
@@ -422,20 +427,22 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     const first = s.jobs[0].space;
     dismiss();
     const verb = {save:'Saved',copy:'Copied',move:'Moved',delete:'Deleted'}[s.operation];
-    const where = first ? ' to '+(s.jobs.length===1 ? first.name : s.jobs.length+' spaces') : '';
+    const where = first ? ' to '+(s.choices.size===1 ? first.name : s.choices.size+' spaces') : '';
     toast(verb+where+(s.pending?' · Copy pending':''),first ? ()=>openSpace(first.id) : null);
   }
-  function pick({operation,items,source,group=false,labels=[],done,spaceName}) {
+  function pick({operation,items,source,group=false,labels=[],done,spaceName,parts}) {
     if (opened() || !items.length) return;
-    session = {operation,items,source,group,labels,done,choices:new Map(),request:0};
+    session = {operation,items,source,group,labels,done,parts,choices:new Map(),request:0};
     const count = items.length, saving = operation === 'save', deleting = operation === 'delete';
     preview.textContent = deleting ? 'Permanently delete '+count+(count===1?' entry':' entries')+' from “'+spaceName+'”? This cannot be undone.'
-      : count === 1 ? labels[0]?.slice(0,140) || (saving?'Message':'Entry') : count+(saving?' messages':' entries');
+      : count === 1 ? labels[0]?.slice(0,140) || (saving?'Message':'Entry')
+      : parts ? count+' selected items'+(saving && parts.some(p=>p.operation==='copy')?' · Notes apply to messages only. Space entries are copied.':'')
+      : count+(saving?' messages':' entries');
     query.value = note.value = '';
     archived.checked = independent.checked = false;
     $('destination-save').hidden = !saving;
-    $('destination-group').hidden = !group;
-    $('destination-independent').hidden = group;
+    $('destination-group').hidden = parts ? !parts.some(p=>p.group) : !group;
+    $('destination-independent').hidden = parts ? !parts.some(p=>p.operation==='save' && !p.group) : group;
     $('destination-inbox').hidden = true;
     list.replaceChildren();
     status('');

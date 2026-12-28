@@ -17,6 +17,8 @@
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/spaces.css" />
   <link rel="stylesheet" href="/space-actions.css" />
+  <link rel="stylesheet" href="/chat-private.css" />
+  <link rel="stylesheet" href="/search.css" />
 </head>
 <body>
   <div id="app" class="app-shell" data-mobile-pane="sidebar" data-section="chats">
@@ -88,10 +90,14 @@
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.5"/></svg>
           </button>
         </header>
+        <button type="button" id="space-back-results" class="btn-ghost btn-sm" hidden>← Back to search results</button>
         <div id="space-search" hidden>
-          <input id="space-query" type="search" maxlength="160" placeholder="Search" aria-label="Search entries" autocomplete="off">
-          <input id="space-day" type="date" aria-label="Entry date in India">
+          <input id="space-query" type="search" maxlength="1024" placeholder="Search this space" aria-label="Search entries" autocomplete="off">
+          <span id="space-match" role="status"></span>
+          <button class="icon-btn" id="space-older-match" aria-label="Older match" title="Older match (Enter)" disabled>↑</button>
+          <button class="icon-btn" id="space-newer-match" aria-label="Newer match" title="Newer match (Shift+Enter)" disabled>↓</button>
           <button class="icon-btn" id="space-clear" aria-label="Close search">✕</button>
+          <label id="space-date-filter">On date <input id="space-day" type="date" aria-label="Entry date in India"></label>
         </div>
         <div class="space-filters" id="space-categories">
           <button class="chip active" data-category="all" aria-pressed="true">All</button>
@@ -99,6 +105,10 @@
           <button class="chip" data-category="pinned" aria-pressed="false">Pinned</button>
           <button class="chip" data-category="media" aria-pressed="false">Media</button>
           <button class="chip" data-category="documents" aria-pressed="false">Documents</button>
+          <button class="chip" data-category="photos" aria-pressed="false">Photos</button>
+          <button class="chip" data-category="audio" aria-pressed="false">Audio</button>
+          <button class="chip" data-category="videos" aria-pressed="false">Videos</button>
+          <button class="chip" data-category="links" aria-pressed="false">Links</button>
         </div>
         <div id="entry-selection" class="selection-bar" hidden>
           <button id="entry-cancel" class="btn-ghost btn-sm">Cancel</button>
@@ -169,14 +179,18 @@
               type="search"
               id="global-search-input"
               placeholder="Search entire archive"
-              aria-label="Search messages, files, names or numbers"
+              aria-label="Search messages, spaces, files, names or numbers" maxlength="1024"
               autocomplete="off"
               spellcheck="false"
             />
             <button type="button" id="btn-clear-global-search" class="clear-input-btn hidden" aria-label="Clear search">✕</button>
             <kbd class="kbd-hint" id="search-kbd-hint">/</kbd>
           </div>
-          <button type="button" class="icon-btn filter-toggle-btn" id="btn-toggle-search-filters" title="Advanced search filters (date, chat, sender)" aria-label="Search filters">
+          <button type="button" id="all-pins" aria-pressed="false" title="All Pins">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="m14 3 7 7-3 1-4 4v4L5 10h4l4-4ZM10 14l-7 7"/></svg>
+            All Pins
+          </button>
+          <button type="button" class="icon-btn filter-toggle-btn" id="btn-toggle-search-filters" title="Advanced search filters" aria-label="Search filters" aria-expanded="false" aria-controls="adv-search-panel">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
             </svg>
@@ -184,17 +198,23 @@
           </button>
         </div>
 
+        <div id="search-scopes" role="group" aria-label="Search scope" hidden>
+          <button data-scope="all" aria-pressed="true">All</button>
+          <button data-scope="chats" aria-pressed="false">Chats</button>
+          <button data-scope="groups" aria-pressed="false">Groups</button>
+          <button data-scope="spaces" aria-pressed="false">Spaces</button>
+        </div>
         <!-- Collapsible Search Filters Panel (works on both Mobile & Desktop) -->
         <div class="adv-search-panel hidden" id="adv-search-panel">
           <div class="adv-grid">
             <label class="adv-field">
-              <span>Chat / Group</span>
+              <span id="search-source-label">Source</span>
               <select id="search-chat-scope" class="compact-input">
-                <option value="">All Chats &amp; Groups</option>
+                <option value="">All sources</option>
               </select>
-              <input id="scope-lookup" class="compact-input" type="search" placeholder="Find any chat…" aria-label="Find chat for search scope">
+              <input id="scope-lookup" class="compact-input" type="search" placeholder="Find a source…" aria-label="Find a search source">
             </label>
-            <label class="adv-field">
+            <label class="adv-field" id="search-sender">
               <span>Sender</span>
               <select id="search-direction" class="compact-input">
                 <option value="all">Anyone</option>
@@ -291,8 +311,11 @@
           <button type="button" class="chip" data-search-cat="AudioAll">Audio</button>
           <button type="button" class="chip" data-search-cat="Videos">Videos</button>
           <button type="button" class="chip" data-search-cat="TextOnly">Text only</button>
+          <button type="button" class="chip" data-search-cat="Links">Links</button>
+          <button type="button" class="chip" data-search-cat="Checklists">Checklists</button>
         </div>
 
+        <div id="search-selection" class="selection-bar" hidden></div>
         <div class="results-scroll" id="search-results-list"></div>
       </section>
 
@@ -346,7 +369,7 @@
 
             <button type="button" class="avatar avatar-btn" id="active-chat-avatar" title="View full-size profile photo" aria-label="View profile photo">?</button>
 
-            <div class="chat-title-block" id="btn-header-open-inspector" role="button" tabindex="0" title="View chat info & transcripts">
+            <div class="chat-title-block" id="btn-header-open-inspector" role="button" tabindex="0" title="View conversation info & transcripts">
               <div class="chat-title-row">
                 <span class="chat-title-text" id="active-chat-name">Chat</span>
                 <span class="chat-phone-tag hidden" id="active-chat-phone"></span>
@@ -354,6 +377,11 @@
               <div class="chat-subtitle-text" id="active-chat-meta"></div>
               <div class="chat-subtitle-text presence-line" id="wa-presence" aria-live="polite" hidden></div>
             </div>
+            <button type="button" class="icon-btn" id="private-note-shortcut" title="Private note" aria-label="Open private note" hidden>
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 3h14a2 2 0 0 1 2 2v10l-6 6H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM21 15h-6v6M8 8h8m-8 4h5"/>
+              </svg>
+            </button>
           </div>
 
           <div class="chat-header-tools">
@@ -426,6 +454,7 @@
           <button type="button" class="chip" data-cat="AudioAll">Audio</button>
           <button type="button" class="chip" data-cat="Videos">Videos</button>
           <button type="button" class="chip" data-cat="Stickers">Stickers</button>
+          <button type="button" class="chip" data-cat="Links">Links</button>
         </div>
 
         <div class="month-filter-banner hidden" id="month-filter-banner" role="region" aria-label="Active month filter">
@@ -475,6 +504,13 @@
 
         <!-- Outbound Message & Attachment Composer -->
         <footer class="chat-composer" id="chat-composer">
+          <div id="draft-status" hidden>
+            <span id="draft-message" role="status"></span>
+            <button id="draft-saved" hidden>Load saved</button>
+            <button id="draft-keep" hidden>Keep mine</button>
+            <button id="draft-ignore" hidden>Dismiss</button>
+            <button id="draft-discard">Discard draft</button>
+          </div>
           <!-- Quoted Reply Preview -->
           <div class="composer-reply-bar hidden" id="composer-reply-bar">
             <div class="composer-reply-body">
@@ -764,7 +800,22 @@
     </div>
   </div>
 
-  <!-- TOAST NOTIFICATION -->
+  <dialog id="private-note" class="private-overlay" aria-labelledby="private-note-title">
+    <header>
+      <h2 id="private-note-title">Private note</h2>
+      <button id="private-note-close" class="icon-btn" aria-label="Close private note">✕</button>
+    </header>
+    <strong id="private-note-chat"></strong>
+    <small id="private-note-time"></small>
+    <div id="private-note-body" tabindex="0"></div>
+    <textarea id="private-note-input" rows="7" aria-label="Note text" placeholder="Write a private note…" hidden></textarea>
+    <p role="status" id="private-note-status"></p>
+    <footer>
+      <button id="private-note-remove" class="btn-ghost">Delete</button>
+      <button id="private-note-cancel" class="btn-ghost">Cancel</button>
+      <button id="private-note-primary" class="btn-secondary">Edit</button>
+    </footer>
+  </dialog>
   <dialog id="item-actions" class="private-overlay" aria-label="Actions">
     <div role="menu"></div>
   </dialog>
@@ -803,11 +854,14 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="/space-actions.js" defer></script>
+  <script src="/chat-notes.js" defer></script>
+  <script src="/drafts.js" defer></script>
   <script src="/conversation.js" defer></script>
   <script src="/archive-tools.js" defer></script>
   <script src="/sidebar.js" defer></script>
   <script src="/desktop-alerts.js" defer></script>
   <script src="/spaces.js" defer></script>
+  <script src="/search.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

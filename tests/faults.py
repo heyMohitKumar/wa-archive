@@ -153,6 +153,10 @@ assert.notEqual(collision.folderRelPath,stmtGetChat.get(group).folder_rel_path);
 console.log('PASS group, duplicate group name and group participant rename');
 const lid='777888999@lid',other='12025550123@s.whatsapp.net';
 insert(lid,'Old','Chats/Old');
+insert(other,'Phone','Chats/Phone');
+const priorLid=stmtGetChat.get(lid).incarnation;
+for(const id of [lid,other])db.prepare('INSERT INTO chat_notes VALUES(?,?,?,?,?)')
+  .run(id,stmtGetChat.get(id).incarnation,crypto.randomUUID(),Date.now(),id===lid?'Alias note body':'Phone note body');
 await processIncomingMessage(sock,incoming('lid1',lid,'Old',{conversation:'LID text'}));
 await processIncomingMessage(sock,incoming('lid2',lid,'Old'));
 await idle();
@@ -161,6 +165,10 @@ const lidReference=crypto.randomUUID();
 db.prepare("INSERT INTO space_entries(id,space_id,text,created_at) VALUES(?,'inbox','Alias note',?)").run(lidReference,Date.now());
 spaceSource.save(lidReference,{chat_id:lid,incarnation:stmtGetChat.get(lid).incarnation,msg_id:'lid1'},ok=>assert(ok));
 await mergeLidChatIntoPnChat(sock,lid,other);
+assert.equal(db.prepare('SELECT body FROM chat_notes WHERE chat_id=?').pluck().get(other),'Phone note body\n\n——\n\nAlias note body');
+assert.equal(db.prepare('SELECT chat_id FROM chat_transitions WHERE previous=?').pluck().get(priorLid),other);
+assert.equal(db.prepare('SELECT count(*) FROM chat_notes').pluck().get(),1);
+console.log('PASS I verified merge keeps both private notes and redirects only the retired incarnation');
 assert.ok(row('lid1',other));assert.equal(stmtGetChat.get(lid),undefined);check(row('lid2',other));
 assert.equal(db.prepare('SELECT count(*) FROM messages WHERE chat_id=? AND message_pinned=1').pluck().get(other),2);
 const mergedReference={id:lidReference};
@@ -191,6 +199,57 @@ const priorSocket=activeSocket, priorSends=sends, privateCalls=[];
 const trap=method=>async()=>{privateCalls.push(method);throw Error('Unexpected WhatsApp operation');};
 activeSocket={...sock,...Object.fromEntries(['sendMessage','relayMessage','sendPresenceUpdate','readMessages',
   'sendReceipt','sendReceipts','presenceSubscribe','chatModify','forwardMessage'].map(k=>[k,trap(k)]))};
+const privateMarker='OnlyInTheNote';
+const originalState=waConnectionStatus.state;
+waConnectionStatus.state='open';
+const getScope=async()=>(await (await fetch(url+'/api/chat-context')).json()).scope;
+privateChats.account(sock.user.id);
+const archive=await getScope();
+const outgoing={archive,chat_id:group,incarnation:stmtGetChat.get(group).incarnation};
+const guardedSend=params=>fetch(url+'/api/send-text',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({...outgoing,text:'Stale fixture',...params})});
+assert.equal((await guardedSend({incarnation:'another'})).status,409);
+assert.equal((await guardedSend({reply_to_id:'missing'})).status,409);
+privateChats.account('9900112233@s.whatsapp.net');
+assert.notEqual(await getScope(),archive);
+assert.equal((await guardedSend({})).status,409);
+const mediaAttempt=await fetch(url+'/api/send-media?'+new URLSearchParams({...outgoing,file_name:'stale.png'}),
+  {method:'POST',headers:{'Content-Type':'application/octet-stream','X-File-Mime':'image/png'},body:png});
+assert.equal(mediaAttempt.status,409);
+privateChats.account(sock.user.id);
+assert.equal(await getScope(),archive);
+assert.deepEqual(privateCalls,[]);
+waConnectionStatus.state=originalState;
+console.log('PASS H stale conversation, account and reply guards reject text and staged media before the fake sender');
+const privateEvents=[];
+const privateListener={write:line=>privateEvents.push(JSON.parse(line.slice(6)))};
+sseClients.add(privateListener);
+const readNote=async chat_id=>(await (await fetch(url+'/api/chat-note?'+new URLSearchParams({
+  chat_id,incarnation:stmtGetChat.get(chat_id).incarnation}))).json()).note;
+for(const chat_id of [jid,group]){
+  const incarnation=stmtGetChat.get(chat_id).incarnation;
+  const r=await fetch(url+'/api/chat-note',{method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':'chat-note'},
+    body:JSON.stringify({chat_id,incarnation,action:'save',version:null,body:privateMarker+'\nविचार'})});
+  assert.equal(r.status,200);
+  assert.equal((await readNote(chat_id)).body,privateMarker+'\nविचार');
+  const meta=await (await fetch(url+'/api/chat-note?'+new URLSearchParams({chat_id,incarnation,meta:1}))).json();
+  assert(meta.note.version && !('body' in meta.note));
+  assert.deepEqual(privateEvents.find(e=>e.type==='chat_note'&&e.chat_id===chat_id),{type:'chat_note',chat_id,incarnation});
+  assert(!JSON.stringify(inbox.one(chat_id)).includes(privateMarker));
+  const year_month=row(chat_id===group?'groupmsg':'A123456',chat_id).year_month;
+  dirtyTranscripts.add(chat_id+'|||'+year_month);
+  for(const path of ['transcript','chat-details','messages','chats','search']){
+    const result=await fetch(url+'/api/'+path+'?'+new URLSearchParams({chat_id,year_month,q:path==='search'?privateMarker:''}));
+    assert.equal(result.status,200);
+    const content=await result.text();
+    assert(!content.includes(privateMarker));
+    if(path==='search')assert.deepEqual(JSON.parse(content),[]);
+  }
+}
+sseClients.delete(privateListener);
+assert(!JSON.stringify(privateEvents).includes(privateMarker));
+assert.deepEqual(privateCalls,[]);
+console.log('PASS I chat and group notes excluded from previews, search, details, messages, transcripts and WhatsApp calls');
 const privateSubmit=async body=>{
   const r=await fetch(url+'/api/spaces',{method:'POST',headers:{'Content-Type':'application/json',
     'X-Archive-Action':'spaces','X-Archive-Operation':crypto.randomBytes(16).toString('hex')},body:JSON.stringify(body)});
@@ -295,6 +354,13 @@ assert.deepEqual(saved.map(m=>m.msg_id),['base-a','hd']);
 assert.equal(saved[1].video_pair.parent,'base-a');
 assert.equal((await pinVideo('base-a',false)).status,200);
 assert.deepEqual(await pinnedVideos(),[]);
+const pinOneRow=(msg_id,pinned)=>fetch(url+'/api/message-pin',{method:'POST',
+  headers:{'Content-Type':'application/json','X-Archive-Action':'message-pin'},
+  body:JSON.stringify({chat_id:jid,incarnation:stmtGetChat.get(jid).incarnation,msg_id,pinned})});
+assert.equal((await pinOneRow('hd',true)).status,200);
+assert.deepEqual((await pinnedVideos()).map(m=>m.msg_id),['base-a','hd']);
+assert.equal((await pinOneRow('base-a',false)).status,200);
+assert.deepEqual(await pinnedVideos(),[]);
 console.log('PASS message pins survive chat merge and keep validated dual-upload videos together');
 // Hold the Drive worker still. A saved name must be immediately visible,
 // even when another folder operation for this very chat needs to finish first.
@@ -327,6 +393,7 @@ assert.ok(row('A123456').file_name.includes(requested));
 check(row('A123456'));
 assert.equal(storage.has(jid),false);
 assert.equal((await (await requestRename(requested)).json()).pending,false);
+assert((await readNote(jid)).body.includes(privateMarker));
 console.log('PASS instant archive rename, stale request, queued folder, retry, FTS, attachment and Drive sync');
 // Exercise the real archive/unarchive and global query paths on the offline
 // fixture. Both rows have a saved file; neither may disappear from search.
@@ -354,6 +421,7 @@ async function checkSections(directQuiet,groupQuiet){
 await quiet(group,true);
 await checkSections(false,true);
 await quiet(jid,true);
+for(const id of [jid,group])assert((await readNote(id)).body.includes(privateMarker));
 await checkSections(true,true);
 for(const route of ['search?category=SavedFiles','recent-media?status=saved','chat-options?q=']){
   const rows=await getRows(route);
@@ -427,6 +495,8 @@ assert.equal(result.stats.totalMessages,beforeErase.totalMessages-removedGroup.m
 assert.equal(result.stats.totalGroups,beforeErase.totalGroups-1);
 assert.equal((await permanent()).status,409);
 assert.equal(inbox.one(group),undefined);
+assert.equal(db.prepare('SELECT 1 FROM chat_notes WHERE chat_id=?').get(group),undefined);
+assert.equal(db.prepare('SELECT chat_id FROM chat_transitions WHERE previous=?').pluck().get(removedGroup.incarnation),null);
 assert(inbox.one(jid));
 assert(!row(photo.msg_id,group));
 assert.equal((await fetch(`${url}/api/media?`+new URLSearchParams({path:photo.media_rel_path}))).status,400);
@@ -441,6 +511,8 @@ assert(erasure.replay(group,'unseen-history',now-100,true));
 const freshFolder=erasure.folder(group,folder);
 assert.notEqual(freshFolder,folder);
 insert(group,'New group',freshFolder,1);
+assert.equal(await readNote(group),null);
+console.log('PASS I rename, archive, deletion and fresh generation isolate notes');
 db.prepare(`INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content)
   VALUES(?,'new-id','2026-12',?,'new-incarnation')`).run(group,now+100);
 db.prepare(`INSERT INTO messages_fts(chat_id,msg_id,text_content) VALUES(?,'new-id','new-incarnation')`).run(group);
@@ -450,6 +522,11 @@ assert.equal(await duringDeletion,true);
 const restored=new Database(path.join(RCLONE_REMOTE,'_System_Backup','archive.sqlite'),{readonly:true,fileMustExist:true});
 try{
   validateSpaces(restored);
+  validateChatPrivacy(restored);
+  validateUnifiedIndex(restored);
+  assert.equal(restored.prepare('SELECT body FROM chat_notes WHERE chat_id=?').pluck().get(jid),privateMarker+'\nविचार');
+  assert.equal(restored.prepare('SELECT body FROM chat_notes WHERE chat_id=?').pluck().get(group),undefined);
+  assert.equal(restored.prepare("SELECT count(*) FROM sqlite_schema WHERE name LIKE '%draft%'").pluck().get(),0);
   assert.equal(restored.prepare('SELECT a.stage FROM space_assets a JOIN space_sources s ON s.asset=a.id WHERE s.entry_id=?').pluck().get(retained),'ready');
   assert.deepEqual(restored.prepare('SELECT text,checked FROM checklist_items WHERE entry_id=? ORDER BY position').all(privateList),
     [{text:'Two',checked:0},{text:'One',checked:1}]);

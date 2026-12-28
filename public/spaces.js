@@ -1,5 +1,5 @@
 // Private views share the archive event stream but never enter the chat composer.
-window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, photo, syncPhoto}) {
+window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, photo, syncPhoto, highlightMatches, backToResults}) {
   const $ = id => document.getElementById(id);
   const app = $('app'), dialog = $('space-dialog'), list = $('space-list');
   const timeline = $('space-history'), input = $('space-input'), thread = $('space-thread');
@@ -8,6 +8,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
   const time = new Intl.DateTimeFormat('en-IN',{timeStyle:'short',timeZone:'Asia/Kolkata'});
   let active = false, selected = '', archived = false, space, count, reply;
   let category = 'all', cursor = {}, listPages = [], expanded = new Set();
+  let matchId, matchBase=0, older=false, newer=false, fromSearch='', stepping=false;
   const positions = new Map();
   let lastView, restoreTop, rendered, focusItem;
   let request = 0, selection = 0, refreshTimer, controller, busy = false;
@@ -91,6 +92,9 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     else history.replaceState(state,'');
   }
   function resetFilters() {
+    matchId=null;
+    matchBase=0;
+    fromSearch='';
     query.value = day.value = '';
     category = 'all';
     cursor = {};
@@ -99,14 +103,14 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
   }
   // Remember a bounded set of history positions, never the text in the composer.
   function stashPosition() {
-    if (!selected || !space || category !== 'all' || query.value || day.value) return;
+    if (!selected || !space || cursor.around || category !== 'all' || query.value || day.value) return;
     positions.delete(selected);
     positions.set(selected,{cursor,top:timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight < 36
       ? null : timeline.scrollTop});
     if (positions.size > 8) positions.delete(positions.keys().next().value);
   }
-  function select(id, push=false) {
-    if (push && selected === id) return;
+  function select(id, push=false, result) {
+    if (push && selected === id && !result) return;
     stashPosition();
     clearSelection();
     visibleEntries.clear();
@@ -119,8 +123,12 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     expanded.clear();
     resetFilters();
     const position = positions.get(id);
-    if (position) cursor = position.cursor;
-    restoreTop = position?.top;
+    if (result) {
+      cursor={around:result.id};
+      matchId=result.id;
+      fromSearch=result.query;
+    } else if (position) cursor=position.cursor;
+    restoreTop=result ? null : position?.top;
     rendered = focusItem = null;
     dialog.close();
     input.value = '';
@@ -144,14 +152,17 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     if (!$('entry-selection').hidden) {
       clearSelection();
       if (isMobile()) remember(true);
-    } else if (selected) select('');
+    } else if (!$('space-back-results').hidden) backToResults();
+    else if (selected) select('');
   }
-  function enter() {
+  function enter(result) {
     active = true;
+    $('space-back-results').hidden=!result;
+    $('space-back').setAttribute('aria-label',result?'Back to search results':'Back to spaces');
     const prior = history.state?.waSpace || (!isMobile() && lastView);
-    archived = !!prior?.archived;
+    archived = result ? !!result.archived : !!prior?.archived;
     listPages = [];
-    select(prior?.id || '');
+    select(result?.space_id || prior?.id || '',!!result,result);
   }
   function leave() {
     lastView = {id:selected,archived};
@@ -225,10 +236,17 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
       if (changedSpace && dialog.open && dialog.dataset.mode === 'info') info();
       // Changes elsewhere shouldn't clear selections, focus or expanded rows here.
       const key = JSON.stringify([filters.toString(),count,page.entries.map(e=>[e.id,e.version,e.reply_target,e.source,e.original])]);
+      older=page.older;
+      newer=page.newer;
       if (reset || key !== rendered) renderHistory(page.entries,reset);
+      else matchControls();
       rendered = key;
     } catch (err) {
       if (!active || version !== request || err.name === 'AbortError') return;
+      if (cursor.around && [400,404].includes(err.status)) {
+        toast('This entry was removed or moved.');
+        return filter();
+      }
       if ([400,404].includes(err.status) && (listPages.length || cursor.before || cursor.after)) {
         listPages = []; cursor = {}; restoreTop = null; return refresh(true);
       }
@@ -238,8 +256,43 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
   }
   function filter(next=category) {
     category = next;
+    matchId=null;
+    matchBase=0;
+    fromSearch='';
     cursor = {};
     refresh(true);
+  }
+  function matchControls(scroll=false) {
+    const keys=[...visibleEntries.keys()].reverse();
+    const index=keys.indexOf(matchId);
+    const searching=!!query.value.trim();
+    $('space-match').textContent=!searching?'':!keys.length?'0':
+      (matchBase+index+1)+' / '+(matchBase+keys.length)+(older?'+':'');
+    $('space-older-match').disabled=!searching || !keys.length || (index===keys.length-1 && !older);
+    $('space-newer-match').disabled=!searching || !keys.length || (!index && !newer);
+    const row=matchId && timeline.querySelector('[data-entry="'+CSS.escape(matchId)+'"]');
+    timeline.querySelector('.highlighted')?.classList.remove('highlighted');
+    row?.querySelector('.msg-bubble')?.classList.add('highlighted');
+    if (row && scroll) (row.querySelector('mark') || row).scrollIntoView({block:'center',inline:'nearest'});
+  }
+  async function nextPage(forward) {
+    if (stepping) return;
+    const ids=[...visibleEntries.keys()];
+    if (!ids.length) return;
+    stepping=true;
+    cursor=forward?{after:ids.at(-1)}:{before:ids[0]};
+    matchBase=forward?Math.max(0,matchBase-100):matchBase+ids.length;
+    matchId=null;
+    fromSearch='';
+    try {await refresh(true);} finally {stepping=false;}
+  }
+  function step(forward) {
+    if (!query.value.trim() || stepping || $('space-'+(forward?'newer':'older')+'-match').disabled) return;
+    const ids=[...visibleEntries.keys()];
+    const next=ids[ids.indexOf(matchId)+(forward?1:-1)];
+    if (!next) return nextPage(forward);
+    matchId=next;
+    matchControls(true);
   }
   function renderHistory(entries,reset) {
     visibleEntries = new Map(entries.map(e=>[e.id,e]));
@@ -251,9 +304,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     const y = timeline.scrollTop;
     const nodes = [];
     for (const chip of $('space-categories').children) pressed(chip,chip.dataset.category === category);
-    if (entries.length && (cursor.after || entries.length === 100)) {
-      nodes.push(button('Older entries',()=>{cursor = {before:entries[0].id}; refresh(true);}));
-    }
+    if (entries.length && older) nodes.push(button('Older entries',()=>nextPage(false)));
     let lastDay;
     for (const e of entries) {
       const stamp = date.format(e.created_at);
@@ -263,15 +314,18 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     }
     if (!entries.length) nodes.push(el('p','space-hint',category !== 'all' || query.value || day.value || count ?
       'No matching entries' : 'Write a note or start a checklist below.'));
-    if (cursor.before || cursor.after) {
-      if (entries.length && (cursor.before || entries.length === 100))
-        nodes.push(button('Newer entries',()=>{cursor = {after:entries.at(-1).id}; refresh(true);}));
+    if (cursor.before || cursor.after || cursor.around) {
+      if (entries.length && newer) nodes.push(button('Newer entries',()=>nextPage(true)));
       nodes.push(button('Latest entries',()=>filter()));
     }
     timeline.replaceChildren(...nodes);
     syncSelection();
     timeline.scrollTop = restoreTop ?? (reset || bottom ? timeline.scrollHeight : y);
     restoreTop = null;
+    const newMatch=query.value.trim() && !visibleEntries.has(matchId);
+    if (newMatch)
+      matchId=(cursor.after ? entries[0] : entries.at(-1))?.id;
+    matchControls(reset || stepping || newMatch);
     if (focusItem && document.activeElement === document.body) {
       const row = timeline.querySelector('[data-entry="'+CSS.escape(focusItem.entry)+'"]');
       const target = row?.querySelector('[data-item="'+CSS.escape(focusItem.item)+'"]') ||
@@ -280,11 +334,9 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     }
     focusItem = null;
   }
-  function mark(node,text) {
-    const term = query.value.trim();
-    const at = term ? text.toLowerCase().indexOf(term.toLowerCase()) : -1;
-    if (at < 0) node.append(text);
-    else node.append(text.slice(0,at),el('mark','',text.slice(at,at+term.length)),text.slice(at+term.length));
+  function mark(node,text,terms=query.value.trim() || fromSearch) {
+    if (terms) node.insertAdjacentHTML('beforeend',highlightMatches(text,terms));
+    else node.append(text);
   }
   function note(node,text) {
     for (const part of text.split(/(https?:\/\/[^\s<>"']+)/gi)) {
@@ -302,8 +354,8 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     mark(title,e.text || 'Checklist');
     node.append(title);
     const done = e.items.filter(i=>i.checked);
-    const match = query.value.trim().toLowerCase();
-    const reveal = match && done.some(i=>i.text.toLowerCase().includes(match));
+    const words=(query.value.trim() || fromSearch).toLowerCase().split(/\s+/).filter(Boolean);
+    const reveal=done.some(i=>words.some(w=>i.text.toLowerCase().includes(w)));
     function item(i) {
       const row = el('label','check-item'), box = el('input'), text = el('span');
       box.type = 'checkbox';
@@ -339,10 +391,10 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     display(!!reveal || expanded.has(e.id));
     node.append(toggle,completed);
   }
-  function attachment(node,e,file) {
+  function attachment(node,e,file,terms) {
     const block = el('div','space-file');
     const label = el(file.url?'a':'span','space-filename');
-    mark(label,file.name);
+    mark(label,file.name,terms);
     if (file.url) {
       label.href = file.url;
       label.download = file.name;
@@ -377,7 +429,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
       const status = file.stage === 'capture' ? 'Copy pending · Original required'
         : file.stage === 'upload' ? 'Saved locally · Upload pending' : 'Attachment unavailable';
       block.append(el('small','',status+(file.retrying?' · Retrying':'')));
-      if (file.retrying) block.append(button('Retry now',()=>save({
+      if (file.retrying && terms===undefined) block.append(button('Retry now',()=>save({
         action:'retry-copy',entry_id:e.id,version:e.version
       }),'space-view'));
     }
@@ -833,15 +885,29 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
   $('space-all').onclick = ()=>showList(false);
   $('space-archived').onclick = ()=>showList(true);
   $('space-name').onclick = $('space-info').onclick = info;
-  $('space-back').onclick = ()=>$('entry-selection').hidden ? select('') : clearSelection();
+  $('space-back').onclick = ()=>!$('entry-selection').hidden ? clearSelection() :
+    $('space-back-results').hidden ? select('') : backToResults();
   $('checklist-new').onclick = ()=>{if (space) editChecklist();};
   $('space-find').onclick = ()=>$('space-search').hidden ? find() : closeSearch();
   $('space-clear').onclick = closeSearch;
   query.oninput = ()=>{
     cursor = {};
+    matchId=null;
+    matchBase=0;
+    fromSearch='';
     controller?.abort();
+    $('space-match').textContent='';
+    $('space-older-match').disabled=$('space-newer-match').disabled=true;
     changed();
   };
+  query.onkeydown=event=>{
+    if (!event.isComposing && ['Enter','ArrowUp','ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      step(event.key==='Enter'?event.shiftKey:event.key==='ArrowDown');
+    }
+  };
+  $('space-older-match').onclick=()=>step(false);
+  $('space-newer-match').onclick=()=>step(true);
   day.onchange = ()=>filter();
   for (const chip of $('space-categories').children) chip.onclick = ()=>filter(chip.dataset.category);
   function key(event) {
@@ -868,5 +934,5 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
       refresh(true);
     } else select(id,true);
   }
-  return {enter,leave,changed,sourcesChanged,back,key,open};
+  return {enter,leave,changed,sourcesChanged,back,key,open,attachment};
 };

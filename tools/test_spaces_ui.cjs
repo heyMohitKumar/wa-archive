@@ -45,7 +45,7 @@ async function run() {
   await start();
   chrome = spawn('google-chrome',[...flags,'--headless','--disable-gpu','--disable-background-networking',
     '--no-first-run','--remote-debugging-pipe','--user-data-dir='+path.join(dir,'chrome'),'about:blank'],
-    {env,stdio:['ignore','ignore','ignore','pipe','pipe']});
+    {env:{...env,FONTCONFIG_FILE:process.env.FONTCONFIG_FILE},stdio:['ignore','ignore','ignore','pipe','pipe']});
   const pending = new Map(), errors = [], actions = [];
   function disconnected() {
     for (const task of pending.values()) task.reject(Error('Chromium disconnected'));
@@ -130,10 +130,13 @@ async function run() {
   }
   const desktop=await tab(1280);
   const phone=await tab(375);
-  const exerciseActions = ()=>require('./test_space_actions.cjs')({
+  const exercise = file=>require(file)({
     url,env,call,evaluate,wait,click,visible,tap,size,value,element,desktop,phone,actions,
     front:async id=>{sessionId=id;await call('Page.bringToFront');}
   });
+  const exerciseActions = ()=>exercise('./test_space_actions.cjs');
+  const privacy = ()=>exercise('./test_chat_private.cjs');
+  const search = ()=>exercise('./test_search_ui.cjs');
   async function finish() {
     assert.deepEqual(errors,[]);
     assert.deepEqual(actions.filter(p=>/^\/api\/(live\/(typing|read)|send-|message-action|forward)/.test(p)),[]);
@@ -145,6 +148,14 @@ async function run() {
   }
   if (process.argv.includes('--actions-only')) {
     await exerciseActions();
+    return finish();
+  }
+  if (process.argv.includes('--privacy-only')) {
+    await privacy();
+    return finish();
+  }
+  if (process.argv.includes('--search-only')) {
+    await search();
     return finish();
   }
   sessionId=desktop;
@@ -343,6 +354,8 @@ async function run() {
     console.log('PASS annotation editing and live source removal on desktop and narrow mobile with independent text retained');
   } finally { fixture.close(); }
   await exerciseActions();
+  await privacy();
+  await search();
   await finish();
 }
 let deadline;

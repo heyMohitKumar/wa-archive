@@ -1,7 +1,8 @@
 // Private archive operations are separate from the WhatsApp writer.
 import {createHash, randomUUID} from 'node:crypto';
-import {migrateSources,validateSources,sourceSearch,sourceCategory} from './space-sources.js';
+import {migrateSources,validateSources} from './space-sources.js';
 import {installSpaceFiles} from './space-files.js';
+import {spaceFilter} from './search-index.js';
 import {normalizeTag} from './space-routing.js';
 
 export function migrateSpaces(db) {
@@ -432,40 +433,34 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
 
   // Keyset pages keep equal timestamps stable. A reply can resolve only in its own space.
   function page(spaceId, anchor, newer, limit, {category='all',q='',day=''} = {}) {
-    check(['all','checklists','pinned','media','documents'].includes(category));
-    const params = [spaceId];
-    let filter = '';
-    if (category === 'checklists') filter += " AND e.kind='checklist'";
-    if (category === 'pinned') filter += ' AND e.pinned=1';
-    if (category === 'media') filter += ` AND ${sourceCategory} IN ('Photos','Videos','Stickers','Audio','Voice Notes')`;
-    if (category === 'documents') filter += ` AND ${sourceCategory}='Documents'`;
+    const categories = {all:'All',checklists:'Checklists',pinned:'Pinned',media:'Media',documents:'Documents',
+      links:'Links',photos:'Photos',audio:'AudioAll',videos:'Videos'};
+    check(typeof category==='string' && Object.hasOwn(categories,category));
+    const params = {spaceId,limit};
+    check(typeof q==='string' && q.length<=1024 && q.trim().split(/\s+/).length<=32);
+    let filter = spaceFilter(q,categories[category],params);
     if (day !== '') {
       check(typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day));
       const from = Date.parse(day+'T00:00:00+05:30');
       check(Number.isFinite(from));
-      filter += ' AND e.created_at>=? AND e.created_at<?';
-      params.push(from,from+86400000);
+      filter += ' AND e.created_at>=@from AND e.created_at<@until';
+      Object.assign(params,{from,until:from+86400000});
     }
-    if (q !== '') {
-      const term = string(q,160).trim();
-      filter += ` AND (instr(lower(e.text),lower(?)) OR (e.kind='checklist' AND EXISTS
-        (SELECT 1 FROM checklist_items i WHERE i.entry_id=e.id AND instr(lower(i.text),lower(?)))) OR ${sourceSearch})`;
-      params.push(term,term,term);
-    }
+    if (anchor) Object.assign(params,{at:anchor.created_at,id:anchor.id});
     const op = newer ? '>' : '<';
     const order = newer ? 'ASC' : 'DESC';
     const rows = db.prepare(`${selectEntry}
-      WHERE e.space_id=? ${filter} ${anchor ? `AND (e.created_at,e.id) ${op} (?,?)` : ''}
-      ORDER BY e.created_at ${order},e.id ${order} LIMIT ?`)
-      .all(...params,...(anchor ? [anchor.created_at,anchor.id] : []),limit);
+      WHERE e.space_id=@spaceId ${filter} ${anchor ? `AND (e.created_at,e.id) ${op} (@at,@id)` : ''}
+      ORDER BY e.created_at ${order},e.id ${order} LIMIT @limit`).all(params);
     return (newer ? rows : rows.reverse()).map(detail);
   }
   const context = db.transaction(id => {
     const target = entry(id);
     const s = space(target.space_id);
-    const before = page(s.id,target,false,25);
-    const after = page(s.id,target,true,25);
-    return {space:s,entry:detail(target),before,after};
+    const before = page(s.id,target,false,26);
+    const after = page(s.id,target,true,26);
+    return {space:s,entry:detail(target),before:before.slice(-25),after:after.slice(0,25),
+      older:before.length>25,newer:after.length>25};
   });
 
   function handle(fn) {
@@ -547,12 +542,20 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
   }));
   app.get('/api/spaces/:id/entries',handle((req,res) => {
     const s = space(req.params.id);
-    const {before,after} = req.query;
-    check(before === undefined || after === undefined);
+    const {before,after,around} = req.query;
+    check([before,after,around].filter(x=>x!==undefined).length<=1);
+    const count = db.prepare('SELECT count(*) FROM space_entries WHERE space_id=?').pluck().get(s.id);
+    if (around!==undefined) {
+      const found=context(around);
+      check(found.space.id===s.id);
+      return res.json({space:s,count,entries:[...found.before,found.entry,...found.after],
+        older:found.older,newer:found.newer});
+    }
     const anchor = before === undefined && after === undefined ? null : entry(before ?? after);
     if (anchor) check(anchor.space_id === s.id);
-    const count = db.prepare('SELECT count(*) FROM space_entries WHERE space_id=?').pluck().get(s.id);
-    res.json({space:s,count,entries:page(s.id,anchor,after !== undefined,100,req.query)});
+    const rows=page(s.id,anchor,after!==undefined,101,req.query);
+    res.json({space:s,count,entries:after ? rows.slice(0,100) : rows.slice(-100),
+      older:!!after || rows.length>100,newer:!!before || (!!after && rows.length>100)});
   }));
   app.get('/api/spaces/entries/:id',handle((req,res) => res.json(context(req.params.id))));
   app.get('/api/spaces/entries/:id/open',handle((req,res) => {
@@ -563,6 +566,7 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
       res.status(404).send(renderLink(null));
     }
   }));
+  return detail;
 }
 
 const time = new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'});

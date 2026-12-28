@@ -4,34 +4,39 @@ Update this file in place. Use IST dates and verified facts. Keep the current ch
 
 ## Current position
 
-**28 Dec 2026, 10:57 IST · Private Spaces milestone 4 complete locally. Stop before milestone 5.**
+**28 Dec 2026, 16:19 IST · Private Spaces milestone 5 · `feature/private-spaces-m5`**
 
-- Local `feature/private-spaces-m4` started from clean `72f23a12bd27d063092d622d7c72efb712ff6742`, verified against local and GitHub `origin/feature/private-spaces-m3`. GitHub repository confirmed private. Main remains `de0f1f5`. Commit and push receipt belong in the handoff.
-- Added shared conversation menus, private Save/Copy/Move, ordered batches with per-item retries, selection and hashtag routing from You (Notes). SQLite adds `space_routes`, destination order, hidden tags and batch receipts. Preserve both outboxes. Database backups exclude media bytes.
-- Remote staging and production untouched. No live migration or service checks. Last Phase 0 evidence only: 44 installed files and both service units matched GCP kit. Drive mirror matched 51/51. Neither kit updated. Azure untouched. Preserve outstanding conflicts, held files and deletion jobs per `docs/BASELINE.md`.
-- Next feature work requires a separate milestone 5 request. The replacement-only updater cannot install new paths. No merge, rollout or kit publication authorized.
+- Local implementation and isolated verification complete. Started clean from verified `origin/feature/private-spaces-m4` at `2a8f29ed6e8859a880a2993df02433f624448a54`. Publication scope is the milestone 5 branch only. Main unchanged.
+- Unified search and All Pins share filters, typed cursors, original navigation and the private picker. Drafts use versioned browser storage by archive, account and chat incarnation. Files stay in tab memory. Private notes sync through SQLite and metadata-only events. Verified merges retain both notes.
+- Additive migration adds `chat_notes`, `chat_transitions`, archive identity and indexes for pins, entries, checklist items, snapshots and original filenames. Allow space and time for initial indexing. Database backups include private notes and exclude browser drafts and attachment bytes. See `README.md` for recovery.
+- Remote staging, production, Azure and both release kits untouched. Last Phase 0 evidence only · 44 installed files and both service units matched the GCP kit. Drive mirror matched 51/51. Preserve outstanding conflicts, held originals and cleanup jobs per `docs/BASELINE.md`.
 
-## Current feature
+## Milestone 5 evidence
 
-Approved specification in `docs/Private-Spaces-Implementation-Prompt.md`. See its acceptance cases A–L. The following breakdown is a suggested order. A checked milestone needs evidence. The remaining cases continue into integration.
+Temporary home and data, loopback-only network, synthetic fixtures, disabled or fake socket, local or mocked rclone and empty config. Node 22.23.2, Python 3.12.3 and Chrome 158. Commands below exited 0.
 
-- [x] 0. Reconcile the GCP application, GCP kit and Drive kit. Preserve any local and OpenCode changes. Record a clean source baseline.
-- [x] 1. Additive migrations, protected Inbox, archive-only text operations, direct links and backup compatibility. Initial A, E and L evidence in milestone 1.
-- [x] 2. Spaces UI, inline checklists, Space Info and live updates. F and mobile emulation verified below.
-- [x] 3. Source references, independent files, storage jobs, cleanup and retention. B, C, D and applicable E checks verified below.
-- [x] 4. Shared menu, destination picker, batch actions and hashtag routing. G and K verified below.
-- [ ] 5. Integrate unified search, All Pins, per-chat drafts and private chat notes. Exercise H, I and J.
-- [ ] 6. Run all acceptance cases A–L, migration and restore rehearsals, regression tests, static asset and installer checks. Prepare the reviewed release candidate.
-- [ ] 7. Only under a separate release request, verify the candidate on GCP, release it, verify the service and reconcile both kits.
+| Check | Result |
+|---|---|
+| `node --test --test-concurrency=1 tests/*.test.js` | 71 passed, 0 failed, skipped, cancelled or TODO |
+| `python3 tests/faults.py` | 25 PASS including injected storage, reconnect and backup failures |
+| `node tools/test_spaces_ui.cjs` | 31 PASS, two browser targets, zero browser exceptions or actual outbound WhatsApp actions |
+| `python3 -B tools/test_code_update.py -v` | 6/6 passed |
+| `bash -n deploy.sh`, `node --check` | Passed shell syntax and 50 JS/CJS files |
+| Installer lists and HTML | Exact match for 62 files and 2 units, all local asset links present, 310 unique IDs |
 
-## Latest evidence
+- **H passed.** Switched chats, groups, Spaces, Vault and search with selection, quote, files and unread badge intact. Verified reload, reattachment notice, missing reply, discard, object URL cleanup, failed, uncertain and partial sends, late confirmations with newer text, quote or file edits, two-tab conflicts, quota failure and recovery, offline merge and recreated-chat isolation. Send responses were simulated in the browser.
+- **I passed.** Two clients added, edited, reloaded and deleted a multiline note. Stale edits were blocked. Tested rename, archive, real merge code on fixtures, permanent chat deletion, backup and exclusion from search, previews, events, notifications, WhatsApp and transcripts.
+- **J passed.** All scopes, filters, ties in both directions, cursor deletion, edits, moves, Hindi, long filename suffixes, annotations, hidden checklist items, next/previous across pages and return scroll. Verified shared pin state, paired videos, mixed file ZIP and private Save/Copy. Group expiry and deletion removed the original pin while the independently pinned PDF stayed byte-identical.
+- H–J exercised at 1280×800 and 320×568. Existing A–G, K and L regression portions passed, including a milestone 4 database upgrade, restart and backup validation. Prior milestone details are in Git.
+- **Resolved during development.** A focused J and B/E run passed 3/4 before correcting a hardcoded fixture filename and preserving extensions on long download names. Rerun passed 4/4. Corrected a note reload assertion to expect read mode and fixed fixture teardown to await the deletion queue. Expected cleanup deferrals recovered under retry. No unresolved test failures.
 
-- Isolated temporary home and data, loopback only, synthetic records and files, disabled or fake socket, empty rclone config and local or mock storage. `node --test --test-concurrency=1 tests/*.test.js` passed 68/68, zero failures, skips, cancellations or TODOs. `python3 tests/faults.py` returned 21 PASS, exit 0. `node tools/test_spaces_ui.cjs` returned 18 PASS, exit 0 with two Chrome clients. `python3 -B tools/test_code_update.py -v` passed 6/6. `bash -n deploy.sh`, `node --check` on 42 JS/CJS files and installer manifest comparison passed (54 application files and 2 service units).
-- **G passed.** Verified unique settings including archived collisions, Hindi normalization, case, multiple and repeated leading tags, prefixes, unknown tags, URLs, quotes, forwarded text, false identities and caption-only media. Verified original content, hidden tags, downloaded bytes, edits, archive/restore, mapping changes, offline delivery, alias replay, history, reconnect, backup/restart and deleted-entry suppression. Manual repeats created fresh entries.
-- **K passed.** At 1280, 375 and 320 px, including a 320×360 short viewport, exercised desktop menus, touch sheets, right-click, long-press, double-click, keyboard, Back, focus, stable scroll, WhatsApp eligibility and confirmations. Verified empty picker, ordering, search, archived choices, cancellation without writes, inline creation, note and copy setting, single-destination Move with stable link after reload, batch Copy/Delete and downloads. Forced a partial group save to two spaces and retried. Source order, original PDF bytes and successful entries survived. Verified lost-response retry and retry after server restart.
-- **Regression portions of A–F and L passed.** Includes milestone 3 upgrade, damaged batch backup rejection, source retention, cleanup, checklists and live updates. Private Save/Copy/Move produced zero instrumented WhatsApp calls and zero browser sends or forwards. Simulated deletion conflicts and a transient cleanup deferral in D passed their retry checks.
-- Fixed a generated filename exposing a routed tag to search, timestamp selection blocking Reply, touch release activating a sheet button, and stale Space Info on immediate reopen. Corrected browser fixtures for Enter, filenames and phone navigation. Final reruns passed. No outstanding test failures. H–J, full A–L rehearsal, physical devices, live WhatsApp/Drive and full installation remain unverified here.
+## Next steps
+
+- [x] Milestones 0–4 · source baseline, Inbox and entries, responsive Spaces, checklists, storage, actions and routing.
+- [x] Milestone 5 · unified search, All Pins, drafts and private chat notes.
+- [ ] Stop before milestone 6. The full A–L integration and installation, migration and restore rehearsals remain separate. Physical phones, production-sized data and live WhatsApp or Drive were not tested. The replacement-only updater cannot install new paths.
+- [ ] Milestone 7 requires separate release approval. No merge, deployment or kit update authorized. Preserve the database and both outboxes before rollback. Use a compatible build and one writer.
 
 ## Decisions to preserve
 
-Keep private operations separate from WhatsApp. Group saves retain independent copies; direct saves default to references. Allow intentional repeats and prevent replay duplicates. Auto-hide checked items and allow recovery. Keep Chats and Groups drafts browser-local. Preserve unified All Pins and private chat notes. Defer To-Do integration.
+Keep private operations separate from WhatsApp. Group saves retain independent copies. Direct saves default to references. Allow intentional repeats and prevent replay duplicates. Auto-hide checked items and allow recovery. Keep Chats and Groups drafts browser-local. Preserve unified All Pins and private chat notes. Defer To-Do integration. See `docs/Private-Spaces-Implementation-Prompt.md` for the approved specification.
