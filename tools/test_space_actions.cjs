@@ -343,6 +343,10 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await fits(picker);
     await capture('mobile-save');
     await size(320,360);
+    // CDP can return the new dimensions before the visualViewport resize
+    // handler has run. Wait for the actual layout change before measuring.
+    await wait(element(picker)+".classList.contains('compact')");
+    await capture('short-viewport');
     await fits(picker);
     await value('#destination-query','alpha');
     await wait(element(option(beta))+'===null');
@@ -441,10 +445,27 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await visible('article#entry');
     assert.equal(await text('header h1'),'Moved');
     assert.match(await text('article#entry'),/Review the two numbers/);
+    const spaceVersion=()=>db.prepare('SELECT version FROM spaces WHERE id=?').pluck().get(moved);
+    await post({action:'update-space',space_id:moved,version:spaceVersion(),name:'Renamed'});
     await call('Page.reload',{ignoreCache:true});
-    await visible('article#entry');
-    assert.equal(await text('header h1'),'Moved');
-    console.log('PASS K mobile inline creation keeps Move single, original link opens after the move and full reload');
+    await wait("document.querySelector('header h1')?.innerText==='Renamed'");
+    await visible('article#entry[aria-current=true]');
+    assert.equal(await evaluate('location.href'),link);
+    const duplicate=await post({action:'copy-entry',entry_id:source,version:2,destination:alpha});
+    const copyUrl=url+(await (await fetch(url+'/api/spaces/entries/'+duplicate)).json()).entry.link;
+    assert.notEqual(copyUrl,link);
+    await post({action:'update-note',entry_id:duplicate,version:1,note:'Edited copy'});
+    await call('Page.navigate',{url:copyUrl});
+    await wait("document.querySelector('article#entry')?.innerText.includes('Edited copy')");
+    assert.equal(await text('header h1'),'Alpha');
+    assert.equal(entries(moved)[0].text,saved[2].text);
+    await post({action:'delete-entry',entry_id:source,version:2,confirm:source});
+    await call('Page.navigate',{url:link});
+    await wait("document.querySelector('header h1')?.innerText==='Entry unavailable'");
+    assert.equal(await evaluate("document.querySelector('article#entry')===null"),true);
+    assert.equal((await fetch(link)).status,404);
+    assert.equal((await fetch(copyUrl)).status,200);
+    console.log('PASS E/K mobile Move, rename and full reload, distinct edited copy, unavailable deleted link');
 
     await front(desktop);
     await evaluate("[...document.querySelectorAll('.space-row')].find(b=>b.querySelector('strong').textContent==='Inbox').click()");
@@ -466,7 +487,7 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await wait(element(confirm)+".innerText==='Retry failed' && !"+element(confirm)+'.disabled');
     const errors = await text('#destination-feedback');
     assert.match(errors,/Review.*report\.pdf.*Attachment unavailable/);
-    assert.match(errors,/Moved.*report\.pdf.*Attachment unavailable/);
+    assert.match(errors,/Renamed.*report\.pdf.*Attachment unavailable/);
     const groupEntries = id=>entries(id).filter(e=>e.text==='Keep for later');
     for (const id of [review,moved]) assert.deepEqual(groupEntries(id).map(e=>e.message),['draft','summary']);
     await capture('retry');

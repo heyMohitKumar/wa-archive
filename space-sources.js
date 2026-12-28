@@ -2,6 +2,7 @@
 // applicable, a share in an asset outside the chat's folder.
 import {createHash} from 'node:crypto';
 import {validMedia} from './archive-storage.js';
+import {validAssetPath} from './space-storage.js';
 import {resolveDownloadFileName} from './archive-utils.js';
 import {routedText} from './space-routing.js';
 import mime from 'mime-types';
@@ -48,12 +49,24 @@ export function validateSources(db, allowLegacy) {
           OR (e.kind IN ('snapshot','attachment') AND
             (snapshot IS NULL OR (json_extract(snapshot,'$.file') IS NOT NULL) != (asset IS NOT NULL))) LIMIT 1`).get() ||
       db.prepare(`SELECT 1 FROM space_assets a WHERE
-        (stage='cleanup') = EXISTS(SELECT 1 FROM space_sources s WHERE s.asset=a.id)
-        OR (stage IN ('ready','upload') AND (size IS NULL OR size<=0 OR md5 IS NULL OR sha256 IS NULL))
-        OR (stage='ready' AND (remote_id IS NULL OR parent_id IS NULL OR attempted!=1))
-        OR (stage='upload' AND local_stamp IS NULL) LIMIT 1`).get())
+        (stage='cleanup') = EXISTS(SELECT 1 FROM space_sources s WHERE s.asset=a.id) LIMIT 1`).get())
     throw Error('Invalid Space asset ownership');
-  db.prepare('SELECT source_key,remote_path,parent_id,local_stamp,attempted,removing,attempts,next_try FROM space_assets LIMIT 0').get();
+  // Stream the journal, using the worker's exact path rules. Check only
+  // persisted evidence here. A valid snapshot cannot prove that bytes exist.
+  const rows = db.prepare(`SELECT id,source_key,remote_path,stage,sha256,md5,size,remote_id,parent_id,
+    local_stamp,attempted,removing,attempts,next_try FROM space_assets`);
+  for (const a of rows.iterate()) {
+    if (!validAssetPath(a) || !Number.isSafeInteger(a.next_try) || a.next_try<0 ||
+        !Number.isSafeInteger(a.attempts) || a.attempts<0 ||
+        ![0,1].includes(a.attempted) || ![0,1].includes(a.removing) ||
+        (a.attempted && !a.parent_id) || (a.remote_id!==null && (!a.remote_id || !a.attempted)) ||
+        (a.removing && (a.stage!=='cleanup' || !a.remote_id)) ||
+        (a.stage==='capture' && (!a.source_key || a.remote_id)) ||
+        (a.stage==='ready' && !a.remote_id) || (a.stage==='upload' && !a.local_stamp) ||
+        (['ready','upload'].includes(a.stage) && (!Number.isSafeInteger(a.size) || a.size<=0 ||
+          !/^[a-f0-9]{32}$/.test(a.md5) || !/^[A-Za-z0-9+/]{43}=$/.test(a.sha256))))
+      throw Error('Invalid Space asset or pending job');
+  }
 }
 
 function describe(row) {

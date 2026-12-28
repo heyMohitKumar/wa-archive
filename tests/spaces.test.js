@@ -1141,9 +1141,23 @@ test('C/E: standalone upload, replay, MIME, byte ranges, owner validation and ba
       assert.equal(result.status,200);assert.ok(Buffer.from(await result.arrayBuffer()).equals(pdf));
     } finally {await restarted.stop();}
     const damaged = new Database(backup);
-    damaged.exec("UPDATE space_assets SET stage='cleanup'");
-    damaged.close();
-    validator(backup,false);
+    try {
+      // These corruptions all preserve SQLite integrity and foreign keys. A
+      // different asset path or a job that can never run must fail preflight.
+      for (const change of [
+        "remote_path='Spaces/Attachments/2026/12/12345678-1234-1234-1234-123456789abc'",
+        "remote_id=''", "parent_id=''", "md5=''",
+        "stage='upload',next_try='unscheduled'",
+        "stage='capture',remote_id=NULL,parent_id=NULL,attempted=0,local_stamp=NULL",
+        "stage='cleanup'"
+      ]) {
+        damaged.exec("BEGIN; UPDATE space_assets SET "+change);
+        assert.throws(()=>validateSpaces(damaged,true),/Invalid Space asset/,change);
+        damaged.exec('ROLLBACK');
+      }
+      damaged.exec("UPDATE space_assets SET remote_id=''");
+      validator(backup,false);
+    } finally {damaged.close();}
   } finally { db.close(); await app.stop(); }
 });
 

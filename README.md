@@ -46,7 +46,7 @@ The last full backup timestamp advances only after both database copies and the 
 
 WhatsApp dual-upload videos share one player in chat, search and Files Vault. The browser chooses HD when supported and falls back to the compatible version if HEVC is unavailable or opens as audio only. Both downloads are available. Grouping is display-only: the archive retains both message IDs, original files and transcript links, without transcoding. Older uploads without a parent key require complementary WhatsApp video markers and an unambiguous match; timestamps alone never group videos.
 
-## Private Spaces development milestone 5
+## Private Spaces release candidate
 
 Choose **Spaces** between Groups and Files Vault. Open **Inbox** or choose **New space**. On a phone, Back returns to the list. A private space works with WhatsApp disconnected. Anyone with archive access can read it. Saving here uses only the archive. **You (Notes)** remains a WhatsApp conversation.
 
@@ -117,9 +117,11 @@ Milestone 5 adds `chat_notes`, `chat_transitions` and the archive and account id
 
 The worker streams bytes into `DATA_DIR/space_outbox` and verifies them before releasing the source hold. It uploads under `Spaces/Attachments/YYYY/MM/<asset ID>` relative to the configured archive root. Space renames and moves leave the physical file in place. The worker verifies destination identity, size and digest before dropping the local copy. Missing, duplicate or conflicting identities can leave work pending. Preserve the files and investigate ownership before any manual intervention.
 
-Verified database backups include metadata, ownership and outstanding jobs. Restore validation accepts older archives and checks upgraded backups for Inbox, entry, checklist and asset consistency. **Database snapshots exclude media bytes and browser drafts.** If a pending upload loses its staged file, the worker protects an available original and can recapture it against the recorded digests. Without the original, staged bytes or a verified upload, the file cannot be recovered. Historic snapshots may retain deleted content.
+Verified database backups include metadata, ownership and outstanding jobs. Restore validation accepts older archives and checks upgraded backups for Inbox, entry, checklist and asset consistency. It checks that storage paths belong to the recorded asset IDs, verified files have digests and identities, and pending jobs have usable scheduling metadata. **Database snapshots exclude media bytes and browser drafts.** Check a real download separately. If a pending upload loses its staged file, the worker protects an available original and can recapture it against the recorded digests. Without the original, staged bytes or a verified upload, the file cannot be recovered. Historic snapshots may retain deleted content.
 
-Before a separately authorized upgrade, preserve a consistent database, session, both outboxes and all outstanding work. Rehearse on an isolated copy and verify Inbox, direct links, search, downloads and job recovery. Keep the sole writer stopped during cutover or rollback. Older code cannot honor copy holds or drain these jobs. Roll back only to a tested compatible build, retaining the current data and queues. The replacement-only updater cannot install these new paths. Do not run the installer for an ordinary update.
+Before a separately authorized upgrade, preserve a consistent database, session, both outboxes and all outstanding work. Rehearse on an isolated copy and verify Inbox, direct links, search, downloads and job recovery. Keep the sole writer stopped during cutover or rollback. The offline updater in the development checkout supports the reviewed 44-to-62-file transition from the December release. Do not run the installer for an ordinary update.
+
+**Rollback depends on the data format.** Once the new service has started, keep the migrated database, `media_outbox` and `space_outbox` together. Pre-Spaces code cannot enforce source holds, manage shared assets or drain these jobs. Use a tested Spaces-compatible build. Restoring a pre-upgrade database loses later messages, private changes, deletion fences and job state. Retain the newer recovery point and both outboxes separately for reconciliation. Never merge directories blindly or replay sends.
 
 ## Choosing a new VM
 

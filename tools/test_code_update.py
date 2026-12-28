@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import code_update as update
 
@@ -137,6 +138,100 @@ u.execute(*sys.argv[1:])
         with self.assertRaises(ValueError):
             update.execute("rollback", self.app, version=self.version)
         self.assertEqual(path.read_bytes(), candidate)
+
+    def prepare_upgrade(self):
+        for f in update.ADDITIONS:
+            (self.app / f).unlink()
+            (self.before / f).unlink()
+        self.initial = update.inventory(self.app, True)
+        self.assertEqual(set(self.initial), update.LEGACY)
+        # Stand-ins for the two installer exports. The package rehearsal also
+        # exercises the real pinned pair without any substitutions.
+        reviewed = {}
+        for f in update.TRANSITION:
+            (self.after / f).write_bytes(b"new " + f.encode())
+            reviewed[f] = tuple(update.digest((kit / f).read_bytes()) for kit in (self.before, self.after))
+        with self.assertRaises(ValueError):
+            update.execute("preview", *self.args)
+        self.enterContext(patch.dict(update.TRANSITION, reviewed))
+        self.version, self.changes = update.execute("preview", *self.args)
+        self.assertEqual(set(self.changes), update.ADDITIONS |
+                         {"public/app.js", "server.js", "tests/inbox.test.js", "install/validate-db.cjs"})
+
+    def test_spaces_install_and_remove_only_verified_additions(self):
+        self.prepare_upgrade()
+        update.execute("apply", *self.args, self.version)
+        self.assertEqual(set(update.inventory(self.app, True)), update.INSTALLED)
+        added = self.app / "public/spaces.js"
+        original = added.read_bytes()
+        added.write_bytes(b"other local change")
+        with self.assertRaises(ValueError):
+            update.execute("rollback", self.app, version=self.version)
+        self.assertEqual(added.read_bytes(), b"other local change")
+        added.write_bytes(original)
+        update.execute("rollback", self.app, version=self.version)
+        self.assertEqual(self.initial, update.inventory(self.app, True))
+        self.assertFalse(added.exists())
+
+    def test_spaces_partial_kit_extra_file_and_unsupported_downgrade(self):
+        self.prepare_upgrade()
+        for f in ("deploy.sh", "install/validate-db.cjs", "services/wa-archiver.service",
+                  "package.json", "install/validate-auth.py"):
+            path = self.after / f
+            original = path.read_bytes()
+            path.write_bytes(b"unexpected")
+            with self.assertRaises(ValueError):
+                update.execute("preview", *self.args)
+            path.write_bytes(original)
+        extra = self.app / "spaces.js"
+        extra.write_bytes(b"preexisting")
+        with self.assertRaises(ValueError):
+            update.execute("apply", *self.args, self.version)
+        self.assertEqual(extra.read_bytes(), b"preexisting")
+        extra.unlink()
+        missing = self.after / "space-files.js"
+        missing.unlink()
+        with self.assertRaises(ValueError):
+            update.execute("preview", *self.args)
+        missing.symlink_to(self.after / "server.js")
+        with self.assertRaises(ValueError):
+            update.execute("preview", *self.args)
+        self.assertEqual(self.initial, update.inventory(self.app, True))
+        with self.assertRaises(ValueError):
+            update.changed([{f: "0"*64 for f in update.INSTALLED}, self.initial])
+
+    def crash_during_upgrade(self, action):
+        self.prepare_upgrade()
+        if action == "rollback":
+            update.execute("apply", *self.args, self.version)
+        replace = update.replace_code
+
+        def interrupt(app, name, data):
+            replace(app, name, data)
+            if name == "public/search.js":
+                raise InterruptedError()
+
+        with patch.object(update, "replace_code", interrupt), self.assertRaises(InterruptedError):
+            update.execute(action, *self.args, self.version)
+        with self.assertRaises(ValueError):
+            update.inventory(self.app, True)
+        added = self.app / ("public/search.js" if action == "apply" else "spaces.js")
+        original = added.read_bytes()
+        added.write_bytes(b"changed during interruption")
+        with self.assertRaises(ValueError):
+            update.execute("recover", self.app, version=self.version)
+        self.assertTrue((self.app / update.STORE / "pending").is_file())
+        self.assertEqual(added.read_bytes(), b"changed during interruption")
+        added.write_bytes(original)
+        update.execute("recover", self.app, version=self.version)
+        self.assertEqual(self.initial, update.inventory(self.app, True))
+        self.assertFalse((self.app / update.STORE / "pending").exists())
+
+    def test_interrupted_spaces_apply(self):
+        self.crash_during_upgrade("apply")
+
+    def test_interrupted_spaces_rollback(self):
+        self.crash_during_upgrade("rollback")
 
 
 if __name__ == "__main__":

@@ -11,9 +11,13 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 function requireSafe(ok) {
   if (!ok) throw Error('Space file verification failed');
 }
+export function validAssetPath(a) {
+  return typeof a.id === 'string' && uuid.test(a.id) && typeof a.remote_path === 'string' &&
+    /^Spaces\/Attachments\/\d{4}\/(0[1-9]|1[0-2])\/[a-f0-9-]+$/.test(a.remote_path) &&
+    path.posix.basename(a.remote_path) === a.id;
+}
 function relative(a) {
-  requireSafe(uuid.test(a.id) && /^Spaces\/Attachments\/\d{4}\/(0[1-9]|1[0-2])\/[a-f0-9-]+$/.test(a.remote_path)
-    && path.posix.basename(a.remote_path) === a.id);
+  requireSafe(validAssetPath(a));
   return a.remote_path;
 }
 function regular(file) {

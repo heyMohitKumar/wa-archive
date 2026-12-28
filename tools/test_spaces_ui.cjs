@@ -115,9 +115,9 @@ async function run() {
     await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<500});
     await call('Emulation.setTouchEmulationEnabled',{enabled:width<500});
   }
-  async function tab(width){
+  async function tab(width,browserContextId){
     sessionId=undefined;
-    const {targetId}=await call('Target.createTarget',{url:'about:blank'});
+    const {targetId}=await call('Target.createTarget',{url:'about:blank',browserContextId});
     sessionId=(await call('Target.attachToTarget',{targetId,flatten:true})).sessionId;
     await call('Runtime.enable');await call('Network.enable');await size(width);
     await call('Page.navigate',{url:url+'/'});
@@ -130,6 +130,8 @@ async function run() {
   }
   const desktop=await tab(1280);
   const phone=await tab(375);
+  const checkOffline=async()=>assert.equal((await (await fetch(url+'/api/status')).json()).state,'connecting');
+  await checkOffline();
   const exercise = file=>require(file)({
     url,env,call,evaluate,wait,click,visible,tap,size,value,element,desktop,phone,actions,
     front:async id=>{sessionId=id;await call('Page.bringToFront');}
@@ -139,8 +141,9 @@ async function run() {
   const search = ()=>exercise('./test_search_ui.cjs');
   async function finish() {
     assert.deepEqual(errors,[]);
-    assert.deepEqual(actions.filter(p=>/^\/api\/(live\/(typing|read)|send-|message-action|forward)/.test(p)),[]);
-    console.log('PASS no browser exceptions or WhatsApp actions');
+    await checkOffline();
+    assert.deepEqual(actions.filter(p=>/^\/api\/(live\/(typing|read)|send-|message-action|forward|chats\/start-number)/.test(p)),[]);
+    console.log('PASS L disconnected, no browser exceptions or outbound WhatsApp actions');
     sessionId=undefined;
     const exited=once(chrome,'exit');
     await call('Browser.close');
@@ -158,7 +161,16 @@ async function run() {
     await search();
     return finish();
   }
+  // The two ordinary tabs share storage for H. This third target has a
+  // separate browser profile and can only receive the checklist via the server.
+  await evaluate("localStorage.setItem('fixture-shared','yes')");
+  sessionId=undefined;
+  const {browserContextId}=await call('Target.createBrowserContext');
+  const independent=await tab(320,browserContextId);
+  assert.equal(await evaluate("localStorage.getItem('fixture-shared')"),null);
   sessionId=desktop;
+  assert.equal(await evaluate("localStorage.getItem('fixture-shared')"),'yes');
+  await evaluate("localStorage.removeItem('fixture-shared')");
   await call('Page.bringToFront');
   await click('#checklist-new');
   await click('.space-form button[type=submit]');
@@ -180,6 +192,8 @@ async function run() {
   const labels="Array.from(document.querySelectorAll('.msg-bubble > .check-item span'),n=>n.innerText).join('|')";
   const toggle="document.querySelector('.check-toggle')?.textContent";
   const tick='.msg-bubble > .check-item input';
+  await wait(labels+"==='Milk|Rice|दूध'");
+  sessionId=independent;
   await wait(labels+"==='Milk|Rice|दूध'");
   sessionId=phone;
   await wait(labels+"==='Milk|Rice|दूध'");
@@ -207,6 +221,9 @@ async function run() {
   await tap(tick);await wait(toggle+"==='Show completed (2)'");
   await tap(tick);await wait(toggle+"==='Show completed (3)'");
   await visible('.check-complete');
+  sessionId=independent;
+  await visible('.check-complete');
+  sessionId=phone;
   await tap('.check-toggle');
   await visible('.check-done input');
   await tap('.check-toggle');
@@ -252,8 +269,11 @@ async function run() {
   await start();
   await wait(labels+"==='Brown rice'");
   sessionId=desktop;await wait(labels+"==='Brown rice'");
+  sessionId=independent;await wait(labels+"==='Brown rice'");
+  sessionId=undefined;
+  await call('Target.disposeBrowserContext',{browserContextId});
   sessionId=phone;
-  console.log('PASS actual server restart resyncs missed change on both clients');
+  console.log('PASS F actual server restart resyncs a missed change on two tabs and a second isolated client');
   // Arrange an explicit drop and screenshot paste. Lose the response to the
   // second upload after the server commits it, then retry from the composer.
   await evaluate(`(()=>{
