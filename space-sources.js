@@ -3,6 +3,7 @@
 import {createHash} from 'node:crypto';
 import {validMedia} from './archive-storage.js';
 import {resolveDownloadFileName} from './archive-utils.js';
+import {routedText} from './space-routing.js';
 import mime from 'mime-types';
 
 export function migrateSources(db) {
@@ -77,11 +78,13 @@ export const sourceCategory = `(SELECT CASE WHEN s.snapshot IS NOT NULL
 export const sourceSearch = `EXISTS(SELECT 1 FROM space_sources s ${liveJoin}
   WHERE s.entry_id=e.id AND instr(lower(CASE WHEN s.snapshot IS NOT NULL THEN
     coalesce(json_extract(s.snapshot,'$.text'),'')||' '||coalesce(json_extract(s.snapshot,'$.file.name'),'')
-  WHEN m.msg_id IS NOT NULL THEN coalesce(m.text_content,'')||' '||
-    CASE WHEN m.media_category IS NOT NULL THEN coalesce(document_name(m.raw_message,m.media_rel_path,m.file_name,m.mime_type),'') ELSE '' END
+  WHEN m.msg_id IS NOT NULL THEN coalesce(routed_text(m.text_content,s.hidden_tags),'')||' '||
+    CASE WHEN m.media_category IS NOT NULL THEN coalesce(document_name(m.raw_message,m.media_rel_path,
+      CASE WHEN s.hidden_tags IS NULL THEN m.file_name END,m.mime_type),'') ELSE '' END
   ELSE '' END),lower(?)))`;
 
 export function spaceSources(db, files, expected) {
+  db.function('routed_text',{deterministic:true},routedText);
   // A physical message removal also retires the pointer within the same chat.
   db.exec(`CREATE TRIGGER IF NOT EXISTS space_message_removed AFTER DELETE ON messages
     WHEN typeof(OLD.chat_id)='text'
@@ -100,7 +103,7 @@ export function spaceSources(db, files, expected) {
     JOIN messages m ON m.chat_id=s.chat AND m.msg_id=s.message
     WHERE s.chat=@chat AND s.instance=@instance AND a.stage IN ('capture','upload') AND a.remote_id IS NULL
     AND (@cut IS NULL OR (m.timestamp>0 AND m.timestamp<@cut)) AND (@path IS NULL OR m.media_rel_path=@path)`);
-  const insert = db.prepare('INSERT INTO space_sources(entry_id,chat,instance,message,snapshot,asset) VALUES(?,?,?,?,?,?)');
+  const insert = db.prepare('INSERT INTO space_sources(entry_id,chat,instance,message,snapshot,asset,hidden_tags) VALUES(?,?,?,?,?,?,?)');
   const findAsset = db.prepare("SELECT id FROM space_assets WHERE source_key=? AND stage!='cleanup'");
   function save(id,b,check) {
     const row = read.get(b.chat_id,b.incarnation,b.msg_id);
@@ -116,11 +119,11 @@ export function spaceSources(db, files, expected) {
     }
     const kind = snapshot ? 'snapshot' : 'reference';
     db.prepare('UPDATE space_entries SET kind=? WHERE id=?').run(kind,id);
-    insert.run(id,row.chat_id,row.incarnation,row.msg_id,snapshot ? JSON.stringify(describe(row)) : null,asset);
+    insert.run(id,row.chat_id,row.incarnation,row.msg_id,snapshot ? JSON.stringify(describe(row)) : null,asset,null);
   }
   function copy(from,to) {
     const s = origin.get(from);
-    insert.run(to,s.chat,s.instance,s.message,s.snapshot,s.asset);
+    insert.run(to,s.chat,s.instance,s.message,s.snapshot,s.asset,s.hidden_tags);
   }
   function detail(entry) {
     const s = origin.get(entry.id);
@@ -128,7 +131,9 @@ export function spaceSources(db, files, expected) {
     const m = s.chat && !s.snapshot && read.get(s.chat,s.instance,s.message);
     const live = s.snapshot ? s.chat && present.get(s.chat,s.instance,s.message) : m && !m.revoked_at;
     entry.original = live ? {chat_id:s.chat,incarnation:s.instance,msg_id:s.message} : null;
-    entry.source = s.snapshot ? JSON.parse(s.snapshot) : live ? describe(m) : null;
+    // The archive's storage label can contain the original caption.
+    entry.source = s.snapshot ? JSON.parse(s.snapshot) : live
+      ? describe(s.hidden_tags ? {...m,file_name:null,text_content:routedText(m.text_content,s.hidden_tags)} : m) : null;
     if (entry.source?.file) {
       const a = owned.get(entry.id);
       let stage = a ? a.stage : m.media_status === 'saved' ? 'source' : 'unavailable';
@@ -168,5 +173,5 @@ export function spaceSources(db, files, expected) {
     return false;
   }
   return {save,copy,detail,capture,file,retry,merge,holds,
-    upload:(entry,meta,asset)=>insert.run(entry,null,null,null,JSON.stringify(meta),asset)};
+    upload:(entry,meta,asset)=>insert.run(entry,null,null,null,JSON.stringify(meta),asset,null)};
 }

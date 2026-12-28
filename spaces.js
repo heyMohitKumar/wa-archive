@@ -2,6 +2,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {migrateSources,validateSources,sourceSearch,sourceCategory} from './space-sources.js';
 import {installSpaceFiles} from './space-files.js';
+import {normalizeTag} from './space-routing.js';
 
 export function migrateSpaces(db) {
   db.transaction(() => {
@@ -48,17 +49,27 @@ export function migrateSpaces(db) {
         UNIQUE(entry_id,position)
       );
 
-      -- Keep only the request fingerprint and resulting ID, even after deletion.
+      -- Retain a fingerprint and result IDs, never the submitted content.
       CREATE TABLE IF NOT EXISTS space_operations (
         token TEXT PRIMARY KEY NOT NULL,
         fingerprint TEXT NOT NULL,
         result_id TEXT NOT NULL
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS space_routes (
+        event BLOB PRIMARY KEY NOT NULL CHECK(length(event)=32)
       ) WITHOUT ROWID;
     `);
     migrateSources(db);
     if (!db.pragma('table_info(spaces)').some(c=>c.name === 'hashtag'))
       db.exec('ALTER TABLE spaces ADD COLUMN hashtag TEXT COLLATE NOCASE');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS spaces_hashtag ON spaces(hashtag) WHERE hashtag IS NOT NULL');
+    if (!db.pragma('table_info(spaces)').some(c=>c.name === 'last_used'))
+      db.exec('ALTER TABLE spaces ADD COLUMN last_used INTEGER');
+    db.exec('CREATE INDEX IF NOT EXISTS spaces_recent ON spaces(last_used) WHERE last_used IS NOT NULL');
+    if (!db.pragma('table_info(space_sources)').some(c=>c.name === 'hidden_tags'))
+      db.exec("ALTER TABLE space_sources ADD COLUMN hidden_tags TEXT CHECK(hidden_tags IS NULL OR json_type(hidden_tags)='array')");
+    if (!db.pragma('table_info(space_operations)').some(c=>c.name === 'batch'))
+      db.exec("ALTER TABLE space_operations ADD COLUMN batch TEXT CHECK(batch IS NULL OR json_type(batch)='object')");
     const now = Date.now();
     db.prepare("INSERT INTO spaces(id,name,created_at,activity) VALUES('inbox','Inbox',?,?) ON CONFLICT(id) DO NOTHING").run(now,now);
   }).immediate();
@@ -67,7 +78,8 @@ export function migrateSpaces(db) {
 export function validateSpaces(db, allowLegacy = false) {
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('spaces','space_entries','space_operations')").all();
   const lists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checklist_items'").get();
-  if (!tables.length && !lists && allowLegacy &&
+  const routes = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='space_routes'").get();
+  if (!tables.length && !lists && !routes && allowLegacy &&
       !db.prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('space_sources','space_assets')").get()) return;
   if (tables.length !== 3) throw Error('Incomplete private archive schema');
   const inbox = db.prepare("SELECT id,name,archived,icon,pinned,created_at,activity,version FROM spaces WHERE lower(trim(name))='inbox' LIMIT 2").all();
@@ -77,6 +89,22 @@ export function validateSpaces(db, allowLegacy = false) {
   db.prepare('SELECT token,fingerprint,result_id FROM space_operations LIMIT 0').get();
   if (db.prepare('PRAGMA foreign_key_check(space_entries)').get()) throw Error('Orphaned private entry');
   validateSources(db,allowLegacy);
+  const additions = [['spaces','last_used'],['space_sources','hidden_tags'],['space_operations','batch']]
+    .filter(([table,column])=>db.pragma('table_info('+table+')').some(c=>c.name === column));
+  if (routes || additions.length || !allowLegacy) {
+    if (!routes || additions.length !== 3) throw Error('Incomplete Space routing or batch schema');
+    db.prepare('SELECT event FROM space_routes LIMIT 0').get();
+    if (db.prepare("SELECT 1 FROM space_sources WHERE hidden_tags IS NOT NULL AND (snapshot IS NOT NULL OR json_type(hidden_tags)!='array') LIMIT 1").get())
+      throw Error('Invalid routed reference');
+    if (db.prepare(`SELECT 1 FROM space_operations WHERE batch IS NOT NULL AND (
+        json_type(batch,'$.start') IS NOT 'integer' OR json_type(batch,'$.rank') IS NOT 'array'
+        OR json_type(batch,'$.ids') IS NOT 'array' OR json_array_length(batch,'$.ids') NOT BETWEEN 1 AND 50
+        OR json_array_length(batch,'$.ids')!=json_array_length(batch,'$.rank')
+        OR EXISTS(SELECT 1 FROM json_each(batch,'$.ids') WHERE type NOT IN ('null','text'))
+        OR EXISTS(SELECT 1 FROM json_each(batch,'$.rank')
+          WHERE type!='integer' OR value < -1 OR value >= json_array_length(batch,'$.ids'))
+      ) LIMIT 1`).get()) throw Error('Invalid Space batch receipt');
+  }
   if (!lists) {
     if (allowLegacy && !db.prepare("SELECT 1 FROM space_entries WHERE kind='checklist' LIMIT 1").get()) return;
     throw Error('Missing checklist items');
@@ -108,14 +136,13 @@ function name(value) {
   check(label.toLowerCase() !== 'inbox', 409, 'Inbox is reserved');
   return label;
 }
-// Space Info stores a setting only. No message processing or routing here.
 function hashtag(value) {
-  const input = string(value,128,true).trim().normalize('NFC');
+  const input = string(value,128,true).trim();
   if (!input) return null;
-  const tag = input.replace(/^#/,'');
-  check(/^[a-zA-Z0-9_\u0900-\u097f\p{M}]+$/u.test(tag) && /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_]*$/u.test(tag),
+  const tag = normalizeTag(input);
+  check(tag && tag.length <= 128,
     400,'Use one hashtag with English or Hindi letters, numbers or underscores.');
-  return '#'+tag;
+  return tag;
 }
 function flag(value) {
   check(typeof value === 'boolean');
@@ -171,27 +198,32 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
     return row;
   };
   const touch = id => db.prepare('UPDATE spaces SET activity=?,version=version+1 WHERE id=?').run(Date.now(),id);
+  // Only explicit destination choices affect the picker. Ticks, pins, automatic
+  // routing and edits must not displace a recently chosen destination.
+  const used = db.prepare(`UPDATE spaces SET last_used=(SELECT coalesce(max(last_used),0)+1
+    FROM spaces WHERE last_used IS NOT NULL) WHERE id=?`);
   const operation = db.prepare('SELECT * FROM space_operations WHERE token=?');
 
-  // A retry returns the original ID without reapplying even a move or delete.
-  const write = db.transaction((token, body, reserved) => {
+  function identify(token,body) {
     // Sort object keys at every level, retaining item order and milestone 1 fingerprints.
     const canonical = JSON.stringify(body, (_,value) =>
       value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(k => [k,value[k]])) : value);
     const fingerprint = createHash('sha256').update(canonical).digest('hex');
     const prior = operation.get(token);
-    if (prior) {
-      check(prior.fingerprint === fingerprint, 409, 'Operation token already used');
-      return {id:prior.result_id,replay:true};
-    }
+    check(!prior || prior.fingerprint === fingerprint, 409, 'Operation token already used');
+    return {prior,fingerprint};
+  }
+  // A retry returns the original ID without reapplying even a move or delete.
+  const write = db.transaction((token, body, reserved) => {
+    const {prior,fingerprint} = identify(token,body);
+    if (prior) return {id:prior.result_id,replay:true};
     const id = mutate(body,reserved);
     db.prepare('INSERT INTO space_operations(token,fingerprint,result_id) VALUES(?,?,?)').run(token,fingerprint,id);
     return {id};
   });
 
-  function mutate(b,reserved) {
-    const now = Date.now();
+  function mutate(b,reserved,now=Date.now()) {
     switch (b.action) {
       case 'create-space': {
         fields(b,['action','name','icon']);
@@ -233,6 +265,7 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
           db.prepare('INSERT INTO space_entries(id,space_id,text,created_at) VALUES(?,?,?,?)')
             .run(id,s.id,string(b.note ?? '',16000,true),now);
           sources.save(id,b,check);
+          used.run(s.id);
         } else {
           check(reserved);
           db.prepare("INSERT INTO space_entries(id,space_id,kind,text,created_at,reply_to) VALUES(?,?,'attachment',?,?,?)")
@@ -300,6 +333,7 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
       case 'copy-entry': {
         fields(b,[...keys,'destination']);
         const to = space(b.destination);
+        used.run(to.id);
         if (b.action === 'copy-entry') {
           const id = randomUUID();
           db.prepare('INSERT INTO space_entries(id,space_id,kind,text,created_at,reply_to) VALUES(?,?,?,?,?,?)')
@@ -325,6 +359,76 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
     touch(e.space_id);
     return e.id;
   }
+
+  // One destination per operation. Bind the token to the entire request,
+  // including item order, and retain only ordering data and successful IDs.
+  // A retry can fill a gap without repeating a success or changing its place.
+  function planBatch(b) {
+    const saving = b.operation === 'save', deleting = b.operation === 'delete';
+    check(['save','copy','move','delete'].includes(b.operation));
+    fields(b,['action','operation','items',deleting?'confirm':'destination',
+      ...(saving?['chat_id','incarnation','note','independent']:['space_id'])]);
+    if (saving) {
+      string(b.chat_id,180);
+      string(b.incarnation,180);
+      if ('independent' in b) flag(b.independent);
+      if ('note' in b) string(b.note,16000,true);
+    } else {
+      space(b.space_id);
+      if (deleting) check(b.confirm === b.space_id);
+      if (b.operation === 'move') check(b.space_id !== b.destination,400,'Choose a different space.');
+    }
+    if (!deleting) space(b.destination);
+    check(Array.isArray(b.items) && b.items.length && b.items.length <= 50,400,'Choose 1 to 50 items.');
+    const ids = b.items.map(item=>{
+      fields(item,saving?['id']:['id','version']);
+      if (!saving) check(Number.isSafeInteger(item.version));
+      return string(item.id,saving?180:64);
+    });
+    check(new Set(ids).size === ids.length);
+    const rows = saving
+      ? db.prepare(`SELECT msg_id FROM messages WHERE chat_id=? AND msg_id IN (SELECT value FROM json_each(?))
+          ORDER BY timestamp,rowid`).pluck().all(b.chat_id,JSON.stringify(ids))
+      : db.prepare(`SELECT id FROM space_entries WHERE space_id=? AND id IN (SELECT value FROM json_each(?))
+          ORDER BY created_at,id`).pluck().all(b.space_id,JSON.stringify(ids));
+    const rank = ids.map(id=>rows.indexOf(id));
+    return {start:Date.now(),rank,ids:ids.map(()=>null)};
+  }
+
+  const applyItem = db.transaction((b,i,plan)=>{
+    const {id,version} = b.items[i], now = plan.start+plan.rank[i];
+    check(plan.rank[i] >= 0,404,b.operation === 'save'?'Original unavailable':'Entry unavailable');
+    if (b.operation === 'save') return mutate({action:'save-message',space_id:b.destination,
+      chat_id:b.chat_id,incarnation:b.incarnation,msg_id:id,note:b.note,independent:b.independent ?? false},null,now);
+    check(entry(id).space_id === b.space_id,409,'Entry moved. Refresh and try again.');
+    return mutate({action:b.operation+'-entry',entry_id:id,version,
+      ...(b.operation === 'delete'?{confirm:id}:{destination:b.destination})},null,now);
+  });
+
+  const batch = db.transaction((token,b)=>{
+    const {prior,fingerprint} = identify(token,b);
+    const plan = prior ? JSON.parse(prior.batch) : planBatch(b);
+    let changed = false;
+    const results = b.items.map((item,i)=>{
+      if (!plan.ids[i]) {
+        try {
+          plan.ids[i] = applyItem(b,i,plan);
+          changed = true;
+        } catch (err) {
+          if (!(err instanceof RequestError)) throw err;
+          return {error:err.message};
+        }
+      }
+      const id = plan.ids[i];
+      const stage = db.prepare('SELECT a.stage FROM space_sources s JOIN space_assets a ON s.asset=a.id WHERE s.entry_id=?')
+        .pluck().get(id);
+      return {id,stage};
+    });
+    const id = prior?.result_id || randomUUID();
+    if (!prior || changed) db.prepare(`INSERT INTO space_operations(token,fingerprint,result_id,batch) VALUES(?,?,?,?)
+      ON CONFLICT(token) DO UPDATE SET batch=excluded.batch`).run(token,fingerprint,id,JSON.stringify(plan));
+    return {id,results,changed};
+  });
 
   // Keyset pages keep equal timestamps stable. A reply can resolve only in its own space.
   function page(spaceId, anchor, newer, limit, {category='all',q='',day=''} = {}) {
@@ -374,6 +478,14 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
     };
   }
   function submit(token,body,upload) {
+    if (body.action === 'batch') {
+      const {id,results,changed} = batch.immediate(token,body);
+      if (changed) {
+        notify({type:'spaces_changed'});
+        files.kick();
+      }
+      return {id,results};
+    }
     let reserved;
     if (body.action === 'upload-file') {
       check(upload);
@@ -388,6 +500,8 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
       files.kick();
     }
     const result = {id};
+    if (body.action === 'update-space')
+      result.space = db.prepare('SELECT * FROM spaces WHERE id=?').get(id);
     if (['save-message','retry-copy','upload-file'].includes(body.action)) {
       const row = {id};
       sources.detail(row);
@@ -416,6 +530,20 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
       ORDER BY pinned DESC,activity DESC,id DESC LIMIT 100`)
       .all(Number(archived),...(anchor ? [anchor.pinned,anchor.activity,anchor.id] : []));
     res.json({spaces:rows});
+  }));
+  app.get('/api/spaces/destinations',handle((req,res)=>{
+    const {archived='0',exclude='',q='',offset='0'} = req.query;
+    check(archived === '0' || archived === '1');
+    check(typeof offset === 'string' && /^\d{1,8}$/.test(offset));
+    const params = {archived:Number(archived),exclude:string(exclude,64,true),q:string(q,160,true).trim(),offset:Number(offset)};
+    const eligible = 'id!=@exclude AND (archived=0 OR @archived)';
+    const rows = db.prepare(`WITH recent AS (SELECT id FROM spaces
+        WHERE ${eligible} AND pinned=0 AND last_used IS NOT NULL ORDER BY last_used DESC LIMIT 3)
+      SELECT id,name,icon,pinned,archived,id IN recent AS recent FROM spaces
+      WHERE ${eligible} AND instr(lower(name),lower(@q))
+      ORDER BY pinned DESC,CASE WHEN pinned THEN activity WHEN id IN recent THEN last_used END DESC,
+        name COLLATE NOCASE,id LIMIT 101 OFFSET @offset`).all(params);
+    res.json({spaces:rows.slice(0,100),more:rows.length>100});
   }));
   app.get('/api/spaces/:id/entries',handle((req,res) => {
     const s = space(req.params.id);

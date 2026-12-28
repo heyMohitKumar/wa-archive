@@ -1,5 +1,5 @@
 // Private views share the archive event stream but never enter the chat composer.
-window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syncPhoto}) {
+window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, photo, syncPhoto}) {
   const $ = id => document.getElementById(id);
   const app = $('app'), dialog = $('space-dialog'), list = $('space-list');
   const timeline = $('space-history'), input = $('space-input'), thread = $('space-thread');
@@ -12,7 +12,9 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
   let lastView, restoreTop, rendered, focusItem;
   let request = 0, selection = 0, refreshTimer, controller, busy = false;
   let staged = [], uploading = false, origins = new Set();
-  const operation = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
+  const {api,post,operation} = actions;
+  const picked = new Map();
+  let visibleEntries = new Map();
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
     if (cls) node.className = cls;
@@ -53,28 +55,19 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
     if (dialog.open) $('space-error').textContent = message;
     else toast(message);
   }
-  async function api(path, options) {
-    const response = await fetch('/api/spaces'+path,options);
-    const data = await response.json().catch(()=>({}));
-    if (!response.ok) throw Object.assign(new Error(data.error || 'Space request failed'),{status:response.status});
-    return data;
-  }
-  // Retrying a dropped response uses the same operation token. An intentional
-  // second save always starts with a new token.
   async function save(body, success, failure) {
     if (busy) { failure?.(); error('Please wait for the previous save.'); return; }
     const view = selection, form = dialog.open && dialog.firstElementChild;
     busy = true;
     $('space-save').disabled = true;
-    const key = operation();
-    const post = () => api('',{method:'POST',headers:{'Content-Type':'application/json',
-      'X-Archive-Action':'spaces','X-Archive-Operation':key},body:JSON.stringify(body)});
     try {
-      const result = await post().catch(err=>{
-        if (err.status) throw err;
-        return post();
-      });
-      if (active && selection === view && (!form || form === dialog.firstElementChild)) success?.(result.id);
+      const result = await post(body);
+      if (active && selection === view && (!form || form === dialog.firstElementChild)) {
+        // An immediate reopen must see the server's normalized tag and new
+        // version, even while the next history request is still in flight.
+        if (result.space?.id === selected && result.space.version >= space?.version) space = result.space;
+        success?.(result.id);
+      }
     } catch (err) {
       failure?.();
       if (active && selection === view) error(err.status ? err.message : 'Save unconfirmed. Reconnect and check the space.');
@@ -115,6 +108,8 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
   function select(id, push=false) {
     if (push && selected === id) return;
     stashPosition();
+    clearSelection();
+    visibleEntries.clear();
     selection++;
     selected = id;
     space = reply = null;
@@ -145,7 +140,11 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
       if (selected && isMobile()) remember(true);
       return;
     }
-    if (selected) select('');
+    if (!active) return;
+    if (!$('entry-selection').hidden) {
+      clearSelection();
+      if (isMobile()) remember(true);
+    } else if (selected) select('');
   }
   function enter() {
     active = true;
@@ -158,6 +157,8 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
     lastView = {id:selected,archived};
     stashPosition();
     active = false;
+    clearSelection();
+    visibleEntries.clear();
     clearFiles();
     origins.clear();
     syncPhoto([]);
@@ -241,6 +242,9 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
     refresh(true);
   }
   function renderHistory(entries,reset) {
+    visibleEntries = new Map(entries.map(e=>[e.id,e]));
+    // Source availability can change without incrementing an entry version.
+    for (const e of entries) if (picked.get(e.id)?.version === e.version) picked.set(e.id,e);
     origins = new Set(entries.flatMap(e=>e.original ? [e.original.chat_id] : []));
     syncPhoto(entries);
     const bottom = timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight < 36;
@@ -265,12 +269,13 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
       nodes.push(button('Latest entries',()=>filter()));
     }
     timeline.replaceChildren(...nodes);
+    syncSelection();
     timeline.scrollTop = restoreTop ?? (reset || bottom ? timeline.scrollHeight : y);
     restoreTop = null;
     if (focusItem && document.activeElement === document.body) {
       const row = timeline.querySelector('[data-entry="'+CSS.escape(focusItem.entry)+'"]');
       const target = row?.querySelector('[data-item="'+CSS.escape(focusItem.item)+'"]') ||
-        row?.querySelector('input:not(:checked),.check-toggle');
+        row?.querySelector('[data-item]:not(:checked),.check-toggle');
       target?.focus({preventScroll:true});
     }
     focusItem = null;
@@ -436,9 +441,15 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
     }
     const footer = el('footer','space-meta');
     footer.append(el('small','',(e.pinned?'Pinned · ':'')+(e.edited_at?'Edited · ':'')+time.format(e.created_at)));
-    footer.append(button('•••',()=>entryActions(e),'space-more','Entry actions'));
+    const more = button('•••',null,'space-more','Entry actions');
+    more.setAttribute('aria-haspopup','menu');
+    more.setAttribute('aria-expanded','false');
+    footer.append(more);
     body.append(footer);
-    row.append(body);
+    const box = el('input','entry-check');
+    box.type = 'checkbox';
+    box.setAttribute('aria-label','Select entry');
+    row.append(box,body);
     return row;
   }
   function setReply(e) {
@@ -503,7 +514,7 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
     stageFiles(event.dataTransfer.files);
   };
   window.addEventListener('paste',event=>{
-    if (!active || !space || dialog.open || !event.clipboardData?.files.length) return;
+    if (!active || !space || dialog.open || actions.opened() || !event.clipboardData?.files.length) return;
     event.preventDefault();
     stageFiles(event.clipboardData.files);
   });
@@ -615,7 +626,7 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
     name.required = true;
     if (s?.id !== 'inbox') body.append(name);
     body.append(icon);
-    if (s) body.append(tag);
+    if (s) body.append(tag,el('small','space-hint','Route new messages from You (Notes) with this leading hashtag. Leave blank to turn off.'));
     (s?.id === 'inbox' ? icon : name).focus();
   }
   function info() {
@@ -637,16 +648,76 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
       button('Delete space',()=>confirmRemoval('Delete space?','Delete “'+s.name+'” and all '+count+' entries permanently?',
         {action:'delete-space',space_id:s.id,version:s.version,confirm:s.id}),'btn-ghost space-danger'));
   }
-  function entryActions(e) {
-    const {body} = panel('Entry actions','actions');
+  const labelFor = e=>e.text || e.source?.text || e.source?.file?.name ||
+    (e.items?'Checklist':e.kind==='reference'?'Saved reference':'Saved entry');
+
+  function selectedFiles() {
+    return [...picked.values()].filter(e=>e.source?.file?.url);
+  }
+  function syncSelection() {
+    const on = !$('entry-selection').hidden, files = selectedFiles();
+    timeline.classList.toggle('selecting',on);
+    $('entry-count').textContent = picked.size ? picked.size+' selected' : 'Select entries';
+    for (const id of ['entry-move','entry-copy','entry-delete']) $(id).disabled = !picked.size;
+    const download = $('entry-download');
+    download.hidden = !files.length;
+    download.textContent = files.length===1?'Download file':'Download '+files.length+' files (.zip)';
+    for (const row of timeline.querySelectorAll('[data-entry]')) {
+      const yes = on && picked.has(row.dataset.entry);
+      row.classList.toggle('picked',yes);
+      row.querySelector('.entry-check').checked = yes;
+      row.querySelector('.msg-bubble').inert = on;
+    }
+  }
+  function clearSelection() {
+    picked.clear();
+    $('entry-selection').hidden = true;
+    syncSelection();
+  }
+  function pickEntry(e) {
+    if (picked.has(e.id)) picked.delete(e.id);
+    else if (picked.size<50) picked.set(e.id,e);
+    else toast('Select up to 50 items per action.');
+    $('entry-selection').hidden = false;
+    syncSelection();
+  }
+  function chooseDestination(operation,one) {
+    const view = selection;
+    const entries = one ? [one] : [...picked.values()].sort((a,b)=>a.created_at-b.created_at || a.id.localeCompare(b.id));
+    actions.pick({operation,source:{space_id:selected},spaceName:space.name,labels:entries.map(labelFor),
+      items:entries.map(({id,version})=>({id,version})),done:()=>{
+        if (view !== selection) return;
+        clearSelection();
+        refresh();
+      }});
+  }
+  $('entry-cancel').onclick = clearSelection;
+  for (const action of ['move','copy','delete']) $('entry-'+action).onclick = ()=>chooseDestination(action);
+  $('entry-download').onclick = ()=>{
+    const files = selectedFiles();
+    if (!files.length) return;
+    const link = el('a');
+    link.href = files.length === 1 ? files[0].source.file.url :
+      '/api/spaces/files.zip?'+new URLSearchParams({ids:files.map(e=>e.id).join(',')});
+    link.download = '';
+    link.click();
+  };
+  timeline.addEventListener('click',event=>{
+    if ($('entry-selection').hidden) return;
+    const row = event.target.closest('[data-entry]');
+    if (!row) return;
+    event.stopPropagation();
+    if (!event.target.matches('.entry-check')) event.preventDefault();
+    pickEntry(visibleEntries.get(row.dataset.entry));
+  },true);
+
+  actions.bind(timeline,'.space-more',button=>{
+    const e = visibleEntries.get(button.closest('[data-entry]').dataset.entry);
+    if (!e) return;
     const ref = {entry_id:e.id,version:e.version};
     const annotated = e.kind === 'reference' || e.kind === 'snapshot';
     const text = [e.text,...(e.items || []).map(i=>(i.checked?'☑ ':'☐ ')+i.text)].filter(Boolean).join('\n');
-    const label = text || e.source?.file?.name || (e.source ? 'Saved entry' : 'Original unavailable');
-    const close = fn=>()=>{dialog.close(); fn();};
-    body.append(el('p','space-preview',(e.kind === 'reference' && !text ? 'Saved reference' : label).slice(0,120)),
-      button('Reply',close(()=>setReply(e))));
-    if (text || e.source?.text) body.append(button('Copy text',close(async()=>{
+    async function copyText() {
       if (!annotated) return copy(text);
       try {
         const fresh = (await api('/entries/'+e.id)).entry;
@@ -654,22 +725,33 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
         if (value) copy(value);
         else error('Original unavailable');
       } catch { error('Entry unavailable'); }
-    })));
-    body.append(button('Copy entry link',close(()=>copy(new URL(e.link,location.href).href,'Entry link copied'))),
-      button(e.pinned?'Unpin':'Pin',()=>save({action:'update-entry',...ref,pinned:!e.pinned},()=>dialog.close())),
-      button(annotated?'Edit note':e.kind==='attachment'?'Edit caption':'Edit',()=>{
-        if (e.items) return editChecklist(e);
-        const caption = e.kind === 'attachment';
-        const text = field(caption?'Caption':'Note',e.text,caption?1024:16000,'textarea');
-        text.rows = 6;
-        editor(caption?'Edit caption':'Edit note',()=>save(annotated ?
-          {action:'update-note',...ref,note:text.value} : {action:'update-entry',...ref,text:text.value},
-          ()=>dialog.close())).append(text);
-        text.focus();
-      }),
-      button('Delete permanently',()=>confirmRemoval('Delete entry?','Permanently delete “'+(e.kind==='reference'&&!text?'Saved reference':label.slice(0,80))+'”?',
-        {action:'delete-entry',...ref,confirm:e.id}),'btn-ghost space-danger'));
-  }
+    }
+    function edit() {
+      if (e.items) return editChecklist(e);
+      const caption = e.kind === 'attachment';
+      const text = field(caption?'Caption':'Note',e.text,caption?1024:16000,'textarea');
+      text.rows = 6;
+      editor(caption?'Edit caption':'Edit note',()=>save(annotated ?
+        {action:'update-note',...ref,note:text.value} : {action:'update-entry',...ref,text:text.value},
+        ()=>dialog.close())).append(text);
+      text.focus();
+    }
+    return [
+      ['reply','Reply',()=>setReply(e)],
+      (text || e.source?.text) && ['text','Copy text',copyText],
+      [e.pinned?'unpin':'pin',e.pinned?'Unpin':'Pin',()=>save({action:'update-entry',...ref,pinned:!e.pinned})],
+      ['move','Move to Space',()=>chooseDestination('move',e),true],
+      ['copy','Copy to Space',()=>chooseDestination('copy',e)],
+      ['link','Copy entry link',()=>copy(new URL(e.link,location.href).href,'Entry link copied')],
+      ['select','Select multiple',()=>{
+        pickEntry(e);
+        timeline.querySelector('.picked .entry-check')?.focus({preventScroll:true});
+      }],
+      ['edit',annotated?'Edit note':e.kind==='attachment'?'Edit caption':'Edit',edit,true],
+      ['delete','Delete permanently',()=>confirmRemoval('Delete entry?','Permanently delete “'+labelFor(e).slice(0,80)+'”?',
+        {action:'delete-entry',...ref,confirm:e.id}),true]
+    ].filter(Boolean);
+  },row=>setReply(visibleEntries.get(row.dataset.entry)));
 
   function editChecklist(e) {
     const title = field('Title (optional)',e?.text || '',240);
@@ -751,7 +833,7 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
   $('space-all').onclick = ()=>showList(false);
   $('space-archived').onclick = ()=>showList(true);
   $('space-name').onclick = $('space-info').onclick = info;
-  $('space-back').onclick = ()=>select('');
+  $('space-back').onclick = ()=>$('entry-selection').hidden ? select('') : clearSelection();
   $('checklist-new').onclick = ()=>{if (space) editChecklist();};
   $('space-find').onclick = ()=>$('space-search').hidden ? find() : closeSearch();
   $('space-clear').onclick = closeSearch;
@@ -766,7 +848,8 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
     if (dialog.open || event.isComposing || event.defaultPrevented || !selected) return;
     if (event.key === 'Escape') {
       event.preventDefault();
-      if (!$('space-search').hidden) closeSearch();
+      if (!$('entry-selection').hidden) clearSelection();
+      else if (!$('space-search').hidden) closeSearch();
       else if (reply) setReply(null);
       else back();
     } else if (((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') ||
@@ -777,5 +860,13 @@ window.archiveSpaces = function({isMobile, toast, copy, openOriginal, photo, syn
   }
   window.addEventListener('pageshow',changed);
   document.addEventListener('visibilitychange',()=>{if (!document.hidden) changed();});
-  return {enter,leave,changed,sourcesChanged,back,key};
+  function open(id) {
+    positions.delete(id);
+    listPages = [];
+    if (id === selected) {
+      resetFilters();
+      refresh(true);
+    } else select(id,true);
+  }
+  return {enter,leave,changed,sourcesChanged,back,key,open};
 };

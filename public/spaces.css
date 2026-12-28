@@ -89,7 +89,6 @@
 .space-form .btn-ghost {min-height:40px;}
 .space-form p {margin:0;}
 .space-form footer {border-top:1px solid var(--border);justify-content:flex-end;}
-.space-preview {white-space:pre-line;max-height:5em;overflow:auto;}
 .space-error:not(:empty) {padding:8px 14px;}
 .space-error,.space-form .space-danger {color:var(--danger);}
 .check-rows {display:grid;gap:8px;}

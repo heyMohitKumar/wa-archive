@@ -16,6 +16,7 @@
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/spaces.css" />
+  <link rel="stylesheet" href="/space-actions.css" />
 </head>
 <body>
   <div id="app" class="app-shell" data-mobile-pane="sidebar" data-section="chats">
@@ -98,6 +99,14 @@
           <button class="chip" data-category="pinned" aria-pressed="false">Pinned</button>
           <button class="chip" data-category="media" aria-pressed="false">Media</button>
           <button class="chip" data-category="documents" aria-pressed="false">Documents</button>
+        </div>
+        <div id="entry-selection" class="selection-bar" hidden>
+          <button id="entry-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <span id="entry-count" aria-live="polite"></span>
+          <button id="entry-download" class="btn-ghost btn-sm" hidden>Download</button>
+          <button id="entry-move" class="btn-ghost btn-sm">Move</button>
+          <button id="entry-copy" class="btn-secondary btn-sm">Copy to Space</button>
+          <button id="entry-delete" class="btn-ghost btn-sm space-danger">Delete</button>
         </div>
         <div id="space-history" tabindex="0" aria-label="Entries"></div>
         <div id="space-reply" hidden></div>
@@ -361,7 +370,7 @@
             <details id="conversation-tools"><summary aria-label="Conversation tools" title="Conversation tools"><span>Tools ⌄</span><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><circle cx="10" cy="4" r="1.7"/><circle cx="10" cy="10" r="1.7"/><circle cx="10" cy="16" r="1.7"/></svg></summary>
             <div class="conversation-menu">
             <button type="button" class="menu-action" id="menu-jump-date" aria-haspopup="dialog" aria-controls="chat-calendar">Jump to date</button>
-            <button type="button" class="menu-action" id="select-messages">Select messages (forward / download)</button>
+            <button type="button" class="menu-action" id="select-messages">Select messages</button>
             <label for="month-jump-select">Filter by month</label>
             <select id="month-jump-select" class="month-select" title="Filter conversation by archived month" aria-label="Filter by month">
               <option value="">Latest</option>
@@ -433,10 +442,11 @@
           </div>
         </div>
 
-        <div id="forward-selection" hidden>
+        <div id="forward-selection" class="selection-bar" hidden>
           <button type="button" id="clear-selection" class="btn-ghost btn-sm">Cancel</button>
           <span id="selection-count" aria-live="polite">Select messages</span>
           <button type="button" id="download-selected" class="btn-ghost btn-sm" hidden>Download .zip</button>
+          <button type="button" id="save-selected" class="btn-secondary btn-sm" disabled>Save to Space</button>
           <button type="button" id="forward-selected" class="btn-secondary btn-sm" disabled>Forward</button>
         </div>
         <!-- Messages Timeline -->
@@ -755,8 +765,44 @@
   </div>
 
   <!-- TOAST NOTIFICATION -->
+  <dialog id="item-actions" class="private-overlay" aria-label="Actions">
+    <div role="menu"></div>
+  </dialog>
+  <dialog id="destination-dialog" class="private-overlay" aria-labelledby="destination-title">
+    <header>
+      <h2 id="destination-title"></h2>
+      <button class="icon-btn" id="destination-close" aria-label="Close">✕</button>
+    </header>
+    <div id="destination-preview"></div>
+    <div id="destination-picker">
+      <div class="destination-search">
+        <input type="search" id="destination-query" maxlength="160" placeholder="Search spaces" aria-label="Search spaces" autocomplete="off">
+        <button id="destination-new">+ New space</button>
+      </div>
+      <div class="destination-filters">
+        <label><input type="checkbox" id="destination-archived"> Include archived</label>
+        <button id="destination-inbox" hidden>Find Inbox</button>
+      </div>
+      <div id="destination-list" role="group" aria-label="Destinations"></div>
+      <div id="destination-save">
+        <label id="destination-independent"><input type="checkbox" id="destination-copy"> Keep independent copy</label>
+        <p id="destination-group">Group messages always save as independent copies, including attachments.</p>
+        <textarea id="destination-note" rows="2" maxlength="16000" placeholder="Personal note (optional)" aria-label="Personal note (optional)"></textarea>
+      </div>
+    </div>
+    <form id="destination-create" autocomplete="off" hidden>
+      <input id="destination-name" aria-label="Space name" placeholder="Space name" maxlength="160" required>
+      <input id="destination-icon" aria-label="Icon (optional)" placeholder="Icon (optional)" maxlength="64">
+    </form>
+    <div id="destination-feedback" role="status" hidden></div>
+    <footer>
+      <button class="btn-ghost" id="destination-cancel">Cancel</button>
+      <button class="btn-secondary" id="destination-confirm" disabled></button>
+    </footer>
+  </dialog>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
+  <script src="/space-actions.js" defer></script>
   <script src="/conversation.js" defer></script>
   <script src="/archive-tools.js" defer></script>
   <script src="/sidebar.js" defer></script>

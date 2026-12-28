@@ -73,7 +73,7 @@ async function run() {
         if (m.error) task.reject(m.error);
         else task.resolve(m.result);
       }
-      if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.text);
+      if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
       if (m.method === 'Network.requestWillBeSent' && m.params.request.method === 'POST')
         actions.push(new URL(m.params.request.url).pathname);
     }
@@ -130,6 +130,23 @@ async function run() {
   }
   const desktop=await tab(1280);
   const phone=await tab(375);
+  const exerciseActions = ()=>require('./test_space_actions.cjs')({
+    url,env,call,evaluate,wait,click,visible,tap,size,value,element,desktop,phone,actions,
+    front:async id=>{sessionId=id;await call('Page.bringToFront');}
+  });
+  async function finish() {
+    assert.deepEqual(errors,[]);
+    assert.deepEqual(actions.filter(p=>/^\/api\/(live\/(typing|read)|send-|message-action|forward)/.test(p)),[]);
+    console.log('PASS no browser exceptions or WhatsApp actions');
+    sessionId=undefined;
+    const exited=once(chrome,'exit');
+    await call('Browser.close');
+    await exited;
+  }
+  if (process.argv.includes('--actions-only')) {
+    await exerciseActions();
+    return finish();
+  }
   sessionId=desktop;
   await call('Page.bringToFront');
   await click('#checklist-new');
@@ -164,7 +181,7 @@ async function run() {
   await wait(toggle+"==='Show completed (1)'");
   const edit=async()=>{
     await click('.msg-bubble:has(.check-title) .space-more');
-    await evaluate("[...document.querySelectorAll('#space-dialog button')].find(b=>b.textContent==='Edit').click()");
+    await click('#item-actions [data-action="edit"]');
     await visible('.check-row');
   };
   await edit();
@@ -275,7 +292,7 @@ async function run() {
   assert.equal(await evaluate("document.querySelectorAll('.msg-bubble:has(.space-file) .space-text').length"),2);
   console.log('PASS mobile file drop, screenshot paste, interrupted retry, filters, photo viewer and desktop synchronization');
 
-  // Exercise the storage API directly. The picker belongs to milestone 4.
+  // Exercise existing storage and original navigation separately from the picker.
   const fixture = new Database(path.join(env.DATA_DIR,'db','archive.sqlite'),{fileMustExist:true});
   try {
     const chat_id='fixture@s.whatsapp.net',msg_id='source-message';
@@ -300,7 +317,7 @@ async function run() {
     await visible(ref+' .space-view');
     console.log('PASS View original opens the saved message in its current conversation');
     await click(ref+' .space-more');
-    await choose('Edit note');
+    await click('#item-actions [data-action="edit"]');
     await value('#space-dialog textarea','My changed annotation');
     await click(commit);
     await wait(element(ref)+".innerText.includes('My changed annotation')");
@@ -325,17 +342,12 @@ async function run() {
     assert.equal(pending.get(),0);
     console.log('PASS annotation editing and live source removal on desktop and narrow mobile with independent text retained');
   } finally { fixture.close(); }
-  assert.deepEqual(errors,[]);
-  assert.deepEqual(actions.filter(p=>/^\/api\/(live\/(typing|read)|send-|message-action|forward)/.test(p)),[]);
-  console.log('PASS no browser exceptions or WhatsApp actions');
-  sessionId=undefined;
-  const exited=once(chrome,'exit');
-  await call('Browser.close');
-  await exited;
+  await exerciseActions();
+  await finish();
 }
 let deadline;
 const timeout = new Promise((_,reject)=>{
-  deadline = setTimeout(()=>reject(Error('UI rehearsal timed out')),150000);
+  deadline = setTimeout(()=>reject(Error('UI rehearsal timed out')),300000);
 });
 Promise.race([run(),timeout]).catch(err=>{console.error(err);process.exitCode=1;}).finally(async()=>{
   clearTimeout(deadline);

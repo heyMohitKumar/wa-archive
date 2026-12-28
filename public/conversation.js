@@ -1,6 +1,6 @@
 // All read/typing traffic originates in a focused, visible conversation. A separate
 // short server lease prevents a suspended or disconnected browser from acting later.
-window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceiptUpdate=()=>{}}) {
+window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceiptUpdate=()=>{},actions}) {
   const $=id=>document.getElementById(id), panel=$('chat-stage'), viewport=$('messages-viewport'),
     list=$('messages-list'), tools=$('conversation-tools'), picker=$('forward-dialog');
   const typing=$('wa-typing-opt'), reads=$('wa-read-opt'), online=$('wa-online-opt');
@@ -196,11 +196,14 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   viewport.addEventListener('scroll',scheduleReads,{passive:true});
   $('composer-input').addEventListener('input',input); $('composer-input').addEventListener('blur',pause);
   $('btn-composer-send').addEventListener('click',pause); $('composer-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey)pause();});
-  for(const name of ['pointerdown','keydown','wheel','touchmove']) document.addEventListener(name,()=>{lastUse=Date.now();refresh();},{passive:true});
+  for(const name of ['pointerdown','keydown','wheel','touchmove']) document.addEventListener(name,()=>{
+    if (actions.opened()) return;
+    lastUse=Date.now();refresh();
+  },{passive:true});
   window.addEventListener('blur',()=>refresh(false,true)); window.addEventListener('pagehide',()=>refresh(false,true));
   window.addEventListener('focus',()=>{lastUse=Date.now();refresh();});document.addEventListener('visibilitychange',()=>refresh());
   const changes=new MutationObserver(()=>{refresh();scheduleReads();});
-  for(const el of [panel,$('app'),...document.querySelectorAll('.modal-overlay,dialog,#inspector-drawer,#conversation-tools')]) changes.observe(el,{attributes:true,attributeFilter:['class','data-mobile-pane','open']});
+  for(const el of [panel,$('app'),...document.querySelectorAll('.modal-overlay,dialog:not(.private-overlay),#inspector-drawer,#conversation-tools')]) changes.observe(el,{attributes:true,attributeFilter:['class','data-mobile-pane','open']});
   setInterval(()=>refresh(true),18000);
   document.addEventListener('click',e=>{if(!tools.contains(e.target)||e.target.closest('.menu-action'))tools.open=false;});
 
@@ -219,6 +222,22 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   let source, busy=false, queryTimer, queryVersion=0, selectionChat='', watchTimer, ticket='';
   const selected=new Map();
   const forwardable=m=>m && (m.media_category ? m.media_status==='saved' && m.media_rel_path : m.text_content);
+  const savable=m=>m && !m.revoked_at && m.msg_type!=='placeholderMessage' && (m.text_content || m.media_category);
+  function selectionItem(m) {
+    const label=(m.document_name||m.text_content||m.file_name||m.media_category||'Message').slice(0,180);
+    return {label,forward:!!forwardable(m),save:!!savable(m),timestamp:m.timestamp,row:m._rowid,
+      hasMedia:!!(m.media_category && m.media_status==='saved' && m.media_rel_path),relPath:m.media_rel_path||''};
+  }
+  function saveMessages(message) {
+    const chat=state.activeChat;
+    if (!chat || (message ? message.chat_id : selectionChat)!==chat.chat_id) return;
+    const rows=message ? [[message.msg_id,selectionItem(message)]] : [...selected]
+      .sort((a,b)=>a[1].timestamp-b[1].timestamp || a[1].row-b[1].row);
+    if (!rows.length || rows.some(([,item])=>!item.save)) return;
+    actions.pick({operation:'save',source:{chat_id:chat.chat_id,incarnation:chat.incarnation},
+      group:!!chat.is_group,items:rows.map(([id])=>({id})),labels:rows.map(([,item])=>item.label),
+      done:()=>{if (!message && selectionChat===chat.chat_id) clearSelection();}});
+  }
   function selectedMediaItems() {
     const out=[];
     for(const [id,item] of selected)if(item.hasMedia)out.push({id,relPath:item.relPath});
@@ -229,7 +248,9 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
     const on=!!selectionChat;
     $('forward-selection').hidden=!on;list.classList.toggle('selecting',on);
     $('selection-count').textContent=selected.size?`${selected.size} selected`:'Select messages';
-    $('forward-selected').disabled=!selected.size||busy;
+    for (const m of state.messages) if (selected.has(m.msg_id)) selected.set(m.msg_id,selectionItem(m));
+    $('forward-selected').disabled=!selected.size||busy||[...selected.values()].some(m=>!m.forward);
+    $('save-selected').disabled=!selected.size||busy||[...selected.values()].some(m=>!m.save);
     const dlBtn=$('download-selected');
     if(dlBtn){
       const mediaItems=selectedMediaItems();
@@ -241,13 +262,20 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   }
   function clearSelection(){selected.clear();selectionChat='';syncSelection();}
   function pick(id){const m=state.messages.find(x=>x.msg_id===id && x.chat_id===selectionChat);
-    if(!forwardable(m)||busy)return;
+    if((!forwardable(m)&&!savable(m))||busy)return;
     if(selected.has(id))selected.delete(id);
-    else if(selected.size<50)selected.set(id,{label:(m.file_name||m.text_content).slice(0,180),hasMedia:Boolean(m.media_category && m.media_status==='saved' && m.media_rel_path),relPath:m.media_rel_path||''});
+    else if(selected.size<50)selected.set(id,selectionItem(m));
     else toast('Select up to 50 items per action.');
     syncSelection();}
-  function beginSelection(id){if(busy){picker.showModal();return;}selectionChat=state.activeChat?.chat_id||'';tools.open=false;if(id&&!selected.has(id))pick(id);else syncSelection();}
+  function beginSelection(id){
+    if(busy){picker.showModal();return;}
+    selectionChat=state.activeChat?.chat_id||'';
+    tools.open=false;
+    if(id&&!selected.has(id))pick(id);else syncSelection();
+    (list.querySelector('.picked .forward-check') || $('clear-selection')).focus({preventScroll:true});
+  }
   $('select-messages').onclick=()=>beginSelection();$('clear-selection').onclick=clearSelection;
+  $('save-selected').onclick=()=>saveMessages();
   $('forward-selected').onclick=()=>{if(selected.size)openPicker(selectionChat,[...selected.keys()]);};
   if($('download-selected'))$('download-selected').onclick=()=>{
     const mediaItems=selectedMediaItems();
@@ -266,7 +294,6 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
     toast(mediaItems.length===1?'Downloading file…':`Downloading ${mediaItems.length} files as ZIP…`);
   };
   list.addEventListener('click',e=>{
-    const start=e.target.closest('[data-select-start]');if(start){start.closest('details').open=false;beginSelection(start.dataset.selectStart);e.stopPropagation();return;}
     if(!selectionChat)return;const row=e.target.closest('.msg-row');if(!row)return;
     const box=row.querySelector('[data-pick-id]');if(e.target!==box)e.preventDefault();e.stopPropagation();if(box)pick(box.dataset.pickId);
   },true);
@@ -340,5 +367,5 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   }}
   function remap(old,id){if(selectionChat===old)selectionChat=id;if(source?.chat===old)source.chat=id;if(typingChat===old)typingChat=id;if(chat===old)chat=id;hotPresence.delete(old);refresh(true);}
   function forget(id){hotPresence.delete(id);if(source?.chat===id||$('forward-to').value===id){picker.close();source=null;queryVersion++;}if(selectionChat===id)clearSelection();if(chat===id){refresh(false,true);hotPresence.delete(id);}}
-  return {tick,receive,forward,syncSelection,clearSelection,refresh,paintPresence,scheduleReads,reconcileRow,remap,forget,disconnect(){seq++;token='';chat='';ready=false;people=[];hotPresence.clear();paintPresence();}};
+  return {tick,receive,forward,forwardable,savable,saveMessages,beginSelection,syncSelection,clearSelection,refresh,paintPresence,scheduleReads,reconcileRow,remap,forget,disconnect(){seq++;token='';chat='';ready=false;people=[];hotPresence.clear();paintPresence();}};
 };

@@ -15,6 +15,11 @@ import {mkdtemp, rm, mkdir, copyFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {migrateSpaces, validateSpaces} from '../spaces.js';
+import {noteRouter,normalizeTag,routedText} from '../space-routing.js';
+
+const beforeRouting = `DROP TABLE space_routes; DROP INDEX spaces_recent;
+  ALTER TABLE spaces DROP COLUMN last_used; ALTER TABLE space_sources DROP COLUMN hidden_tags;
+  ALTER TABLE space_operations DROP COLUMN batch;`;
 
 const root = new URL('..',import.meta.url);
 const token = () => randomBytes(16).toString('hex');
@@ -45,7 +50,10 @@ async function start(dir, extras={}) {
     const r = await fetch(url+api,{method:'POST',headers:{'Content-Type':'application/json',
       'X-Archive-Action':'spaces','X-Archive-Operation':key,...headers},body:JSON.stringify(body)});
     assert.equal(r.status,status,body.action);
-    if (status === 200) return (await r.json()).id;
+    if (status === 200) {
+      const value = await r.json();
+      return body.action === 'batch' ? value : value.id;
+    }
   }
   return {url,get,post,crash:async()=>{child.kill('SIGKILL'); await exited;},stop:async () => {child.kill(); assert.equal((await exited)[0],0);}};
 }
@@ -65,7 +73,7 @@ test('A: additive upgrade, protected Inbox, legacy restore, restart and verified
   const db = new Database(file);
   try {
     // Recreate the pre-Spaces shape of the archive with both search indexes.
-    db.exec(`DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
+    db.exec(`DROP TABLE space_routes; DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP TABLE space_entries; DROP TABLE spaces; DROP TABLE space_operations;
       INSERT INTO chats(chat_id,display_name,is_group,folder_rel_path) VALUES('fixture@g.us','Team',1,'Groups/Team');
       INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content)
         VALUES('fixture@g.us','one','2026-12',1797000000,'legacy invoice');
@@ -314,7 +322,7 @@ test('F: a milestone 1 database upgrades twice without changing text entries',as
   const db = new Database(':memory:');
   try {
     migrateSpaces(db);
-    db.exec("DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP INDEX spaces_hashtag; ALTER TABLE spaces DROP COLUMN hashtag; INSERT INTO space_entries(id,space_id,text,created_at) VALUES('old','inbox','Legacy',1)");
+    db.exec(beforeRouting+"DROP TABLE space_sources; DROP TABLE space_assets; DROP TABLE checklist_items; DROP INDEX spaces_hashtag; ALTER TABLE spaces DROP COLUMN hashtag; INSERT INTO space_entries(id,space_id,text,created_at) VALUES('old','inbox','Legacy',1)");
     validateSpaces(db,true);
     migrateSpaces(db);
     migrateSpaces(db);
@@ -327,7 +335,7 @@ test('A: a milestone 2 backup upgrades twice with its checklist, ID and hashtag 
   const db = new Database(':memory:');
   try {
     migrateSpaces(db);
-    db.exec(`DROP TABLE space_sources; DROP TABLE space_assets;
+    db.exec(beforeRouting+`DROP TABLE space_sources; DROP TABLE space_assets;
       UPDATE spaces SET hashtag='#ideas' WHERE id='inbox';
       INSERT INTO space_entries(id,space_id,kind,text,created_at) VALUES('saved','inbox','checklist','Legacy',1);
       INSERT INTO checklist_items VALUES('one','saved',0,'Keep',1)`);
@@ -340,6 +348,55 @@ test('A: a milestone 2 backup upgrades twice with its checklist, ID and hashtag 
     assert.deepEqual(row,{hashtag:'#ideas',id:'saved',text:'Keep',checked:1});
     assert.equal(db.prepare('SELECT count(*) FROM space_assets').pluck().get(),0);
   } finally {db.close();}
+});
+
+test('G: normalized whole tokens and the original routing decision survive deletion, restart and backup',async t=>{
+  const dir = await fixture(t), file = path.join(dir,'routing.sqlite');
+  const chat = {chat_id:'fixture@s.whatsapp.net',incarnation:'first'};
+  const event = {msg_id:'event',text_content:'  #READ #अज्ञात\t#क़लम_१ #read\nKeep  this #READ'};
+  const db = new Database(file);
+  try {
+    migrateSpaces(db);
+    db.exec(beforeRouting);
+    db.exec(`UPDATE spaces SET hashtag='#Read' WHERE id='inbox';
+      INSERT INTO spaces(id,name,created_at,activity,hashtag) VALUES('other','Other',1,1,'#क़लम_१');
+      INSERT INTO space_entries(id,space_id,kind,text,created_at) VALUES('ref','inbox','reference','legacy',1);
+      INSERT INTO space_sources(entry_id,chat,instance,message) VALUES('ref','account','first','123')`);
+    validateSpaces(db,true);
+    migrateSpaces(db);
+    migrateSpaces(db);
+    validateSpaces(db);
+    assert.equal(db.prepare('SELECT message FROM space_sources').pluck().get(),'123');
+    const route = db.transaction(noteRouter(db));
+    assert.equal(route(chat,event,true),true);
+    const rows = db.prepare('SELECT * FROM space_sources WHERE hidden_tags IS NOT NULL').all();
+    assert.equal(rows.length,2);
+    for (const r of rows) {
+      assert.equal(routedText(event.text_content,r.hidden_tags),'#अज्ञात\tKeep  this #READ');
+      assert.equal(routedText('#read #idea Edited',r.hidden_tags),'#idea Edited');
+      assert.equal(routedText('Edited #read',r.hidden_tags),'Edited #read');
+    }
+    assert.equal(normalizeTag('RÉAD'),normalizeTag('#re\u0301ad'));
+    assert.equal(normalizeTag('क़लम_१'),normalizeTag('#क़लम_१'));
+    for (const tag of ['#','##two','#।','#́','#not-valid','x/y']) assert.equal(normalizeTag(tag),null);
+    for (const text of ['#read.','#read-later','#reading','#READ/','https://example.test/#read','Words #read',' #unknown']) {
+      assert.equal(route(chat,{msg_id:text,text_content:text},true),false);
+    }
+    assert.equal(route(chat,{...event,msg_id:'historical'},false),false);
+    db.exec("DELETE FROM space_entries; UPDATE spaces SET hashtag='#unknown' WHERE id='inbox'");
+    await db.backup(path.join(dir,'copy.sqlite'));
+  } finally { db.close(); }
+  const restored = new Database(path.join(dir,'copy.sqlite'));
+  try {
+    validateSpaces(restored);
+    const route = restored.transaction(noteRouter(restored));
+    for (const msg_id of ['event','historical',' #unknown'])
+      assert.equal(route({...chat,incarnation:'again'},{msg_id,text_content:'#unknown'},true),false);
+    assert.equal(restored.prepare('SELECT count(*) FROM space_entries').pluck().get(),0);
+    assert.equal(route(chat,{msg_id:'fresh',text_content:'#unknown'},true),true);
+    restored.exec('DROP TABLE space_routes');
+    assert.throws(()=>validateSpaces(restored,true),/Incomplete/);
+  } finally {restored.close();}
 });
 
 // All bytes are generated here. The tag at the end catches truncated transfers.
@@ -395,6 +452,108 @@ function seed(db,dir,group=true) {
   return {body,remote,erase,expire};
 }
 const readEntry = async (app,id)=>(await app.get('/entries/'+id)).entry;
+test('K: picker order, pinned and recent exclusions, archive, search and hashtag collisions',async t=>{
+  const dir = await fixture(t);
+  const app = await start(dir);
+  const {get,post} = app;
+  try {
+    const make = name=>post({action:'create-space',name});
+    const rows = async (q='')=>(await get('/destinations'+q)).spaces;
+    const alpha = await make('alpha'), last = await make('Zulu'), beta = await make('Beta');
+    const archived = await make('Old'), pinned = await make('Pinned'), extra = await make('Delta');
+    const edit = async (space_id,changes,status)=>post({action:'update-space',space_id,
+      version:(await get('/'+space_id+'/entries')).space.version,...changes},status);
+    await edit(archived,{archived:true,hashtag:'#क़लम_१'});
+    await edit(alpha,{hashtag:'#क़लम_१'},409);
+    await edit(pinned,{pinned:true,hashtag:'Travel'});
+    await edit(alpha,{hashtag:'#TRAvel'},409);
+    await edit(alpha,{hashtag:'#two #tags'},400);
+    assert.deepEqual((await rows()).map(s=>s.name),['Pinned','alpha','Beta','Delta','Inbox','Zulu']);
+    const id = await post({action:'create-entry',space_id:'inbox',text:'Test'});
+    for (const destination of [alpha,beta,last,extra,pinned])
+      await post({action:'copy-entry',entry_id:id,version:1,destination});
+    await post({action:'create-entry',space_id:alpha,text:'Later activity'});
+    const names = (await rows()).map(s=>s.name);
+    assert.deepEqual(names,['Pinned','Delta','Zulu','Beta','alpha','Inbox']);
+    assert.deepEqual((await rows('?exclude='+last)).map(s=>s.name),['Pinned','Delta','Beta','alpha','Inbox']);
+    assert.deepEqual((await rows('?archived=1&q=OL')).map(s=>[s.name,s.archived]),[['Old',1]]);
+    assert.equal((await rows('?q=old')).length,0);
+    for (let n=0;n<102;n++) await make('Number '+n);
+    const a = await get('/destinations'), b = await get('/destinations?offset=100');
+    assert(a.more && !b.more);
+    assert.equal(new Set([...a.spaces,...b.spaces].map(s=>s.id)).size,108);
+  } finally {await app.stop();}
+});
+
+test('K: ordered group batch fills a failed attachment slot across restart, repeats intentionally, moves and deletes once',async t=>{
+  const dir = await fixture(t);
+  let app = await start(dir);
+  const db = new Database(filename(dir));
+  try {
+    const {body:{chat_id,incarnation}} = seed(db,dir);
+    db.exec("UPDATE messages SET media_status='pending' WHERE msg_id='pdf'");
+    const add = db.prepare("INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content) VALUES(?,?,'2026-08',?,?)");
+    add.run(chat_id,'last',stamp,'Third');
+    add.run(chat_id,'first',stamp-1,'First');
+    const request = {action:'batch',operation:'save',chat_id,incarnation,destination:'inbox',
+      items:[{id:'last'},{id:'pdf'},{id:'first'}],note:'Shared note',independent:false};
+    const key = token();
+    for (const items of [[],[{id:'last'},{id:'last'}],Array.from({length:51},(_,n)=>({id:String(n)})),
+      [{id:'last',version:1}],[{id:'pdf',path:'other'}]]) await app.post({...request,items},400);
+    await app.post({...request,destination:['inbox']},400);
+    const first = await app.post(request,200,key);
+    assert(first.results[0].id && first.results[2].id);
+    assert.match(first.results[1].error,/Attachment unavailable/);
+    const entries = async ()=>(await app.get('/inbox/entries')).entries;
+    assert.deepEqual((await entries()).map(e=>e.source.text),['First','Third']);
+    await app.post({...request,note:'Changed'},409,key);
+    await app.stop();
+    db.exec("UPDATE messages SET media_status='saved' WHERE msg_id='pdf'");
+    app = await start(dir);
+    const again = await app.post(request,200,key);
+    assert.equal(again.id,first.id);
+    assert.equal(again.results[0].id,first.results[0].id);
+    assert.equal(again.results[2].id,first.results[2].id);
+    assert(again.results[1].id);
+    assert.deepEqual((await entries()).map(e=>e.source.text),['First','Original caption','Third']);
+    assert((await entries()).every(e=>e.kind==='snapshot' && e.text==='Shared note'));
+    assert.equal(new Set([...again.results,...(await app.post(request)).results].map(r=>r.id)).size,6);
+    const dest = await app.post({action:'create-space',name:'Destination'});
+    const copy = {action:'batch',operation:'copy',space_id:'inbox',destination:dest,
+      items:again.results.map(({id})=>({id,version:1}))};
+    const copied = (await app.post(copy)).results;
+    assert.deepEqual((await app.get('/'+dest+'/entries')).entries.map(e=>e.source.text),['First','Original caption','Third']);
+    const move = {...copy,operation:'move'};
+    await app.post({...move,destination:'inbox'},400);
+    const before = await readEntry(app,copy.items[0].id);
+    const moveKey = token();
+    for (let i=0;i<2;i++) assert.deepEqual((await app.post(move,200,moveKey)).results.map(e=>e.id),copy.items.map(e=>e.id));
+    const after = await readEntry(app,before.id);
+    assert.equal(after.space_id,dest);
+    assert.equal(after.link,before.link);
+    assert.equal(after.created_at,before.created_at);
+    assert((await app.post(copy)).results.every(r=>r.error));
+    const del = {action:'batch',operation:'delete',space_id:dest,items:copied.map(({id})=>({id,version:1}))};
+    await app.post(del,400);
+    const delKey = token();
+    for (let i=0;i<2;i++) assert((await app.post({...del,confirm:dest},200,delKey)).results.every(r=>r.id));
+    assert.equal((await app.get('/'+dest+'/entries')).count,3);
+    assert.equal((await entries()).length,3);
+    await app.post(request,200,key);
+    assert.equal((await entries()).length,3);
+    assert.equal(db.prepare('SELECT count(*) FROM space_assets').pluck().get(),1);
+    validateSpaces(db);
+    const snapshot = path.join(dir,'batch.sqlite');
+    await db.backup(snapshot);
+    validator(snapshot);
+    const damaged = new Database(snapshot);
+    try {
+      damaged.prepare("UPDATE space_operations SET batch='{}' WHERE token=?").run(key);
+      assert.throws(()=>validateSpaces(damaged,true),/batch receipt/);
+      validator(snapshot,false);
+    } finally {damaged.close();}
+  } finally {db.close();await app.stop();}
+});
 const fileUrl = (app,id)=>app.url+'/api/spaces/files/'+id;
 async function download(app,id) {
   const response = await fetch(fileUrl(app,id));

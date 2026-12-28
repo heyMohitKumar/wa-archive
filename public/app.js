@@ -67,8 +67,12 @@
   // Keep the same single pane when a phone turns sideways.
   const mobileLayout=window.matchMedia('(max-width:820px), (pointer:coarse) and (max-width:1024px) and (max-height:540px)');
   const isMobile=()=>mobileLayout.matches;
-  const liveUI = window.archiveConversation({state,isMobile,toast:showToast,onCanonical:adoptChat,onReceiptUpdate:refreshOpenMessageInfo});
-  const spacesUI = window.archiveSpaces({isMobile,toast:showToast,copy:copyToClipboard,
+  const actions = window.archiveSpaceActions({isMobile,toast:showToast,openSpace:id=>{
+    navigate('spaces');
+    spacesUI.open(id);
+  }});
+  const liveUI = window.archiveConversation({state,isMobile,actions,toast:showToast,onCanonical:adoptChat,onReceiptUpdate:refreshOpenMessageInfo});
+  const spacesUI = window.archiveSpaces({isMobile,actions,toast:showToast,copy:copyToClipboard,
     openOriginal:async (origin,current)=>{
       const chat=await byId(origin.chat_id);
       if (!current()) return;
@@ -260,15 +264,21 @@
     return "";
   }
 
-  function showToast(msg) {
+  function showToast(msg,open) {
     const box = $("toast-container");
     const el = document.createElement("div");
     el.className = "toast";
     el.textContent = msg;
+    if (open) {
+      const button = document.createElement('button');
+      button.textContent = 'Open';
+      button.onclick = ()=>{el.remove(); open();};
+      el.append(button);
+    }
     box.replaceChildren(el);
     setTimeout(() => {
       el.remove();
-    }, 2300);
+    }, open ? 6500 : 2300);
   }
 
   async function copyToClipboard(text, label = "Copied") {
@@ -308,6 +318,7 @@
   }
 
   window.addEventListener("popstate", () => {
+    if (actions.back()) return;
     if (leavingStatus) { leavingStatus = false; return; }
     const infoDlg = $("message-info-dialog");
     if (infoDlg?.open) {
@@ -335,6 +346,11 @@
       return;
     }
     if (state.primaryMode === "spaces") return spacesUI.back();
+    if (!$('forward-selection').hidden) {
+      liveUI.clearSelection();
+      if (isMobile()) setMobilePane('chat',true);
+      return;
+    }
     if (state.inspectorOpen && isMobile()) {
       toggleInspector(false);
       return;
@@ -1360,8 +1376,6 @@
     }
     const footer=$('msg-'+rows[0].msg_id)?.closest('.msg-row')?.querySelector('.msg-footer');
     if (!footer) return;
-    const button=footer.querySelector('[data-message-pin]');
-    if (button) button.textContent=pinned?'Unpin':'Pin';
     footer.querySelector('.pin-mark')?.remove();
     if (pinned) footer.querySelector('.msg-time').insertAdjacentHTML('afterbegin',pinMark);
   }
@@ -1384,29 +1398,32 @@
     } catch(err) { showToast(err.message||'Could not update pin.'); }
     finally {pendingPins.delete(m);}
   }
-  // Avoid building hundreds of hidden menus and duplicating message text
-  // in attributes on every switch. Keep native details once opened.
-  function openMessageActions(button){
-    const row=button.closest('.msg-row');
-    const m=state.messages.find(x=>x.msg_id===row.dataset.dblReply);
-    if(!m)return;
-    const copy=messageCopyText(m);
-    const id=escapeHtml(m.msg_id),age=Date.now()/1000-m.timestamp;
-    const menu=document.createElement('details');
-    menu.className='message-actions';
-    menu.innerHTML=`<summary aria-label="Message actions" title="Reply, pin, info, copy or forward">•••</summary><div>
-      <button type="button" class="msg-copy-btn" data-reply-msg="${id}" data-reply-sender="${escapeHtml(row.dataset.dblSender)}" data-reply-snippet="${escapeHtml(row.dataset.dblSnippet)}" title="Reply to this message">↩ Reply</button>
-      <button type="button" class="msg-copy-btn" data-message-pin="${id}" title="Pin or unpin in this archive only">${m.message_pinned?'Unpin':'Pin'}</button>
-      <button type="button" class="msg-copy-btn" data-msg-info="${id}" title="Message &amp; receipt info">Info</button>
-      ${copy?`<button type="button" class="msg-copy-btn" data-copy-text="${escapeHtml(copy)}" title="Copy message text">Copy</button>`:''}
-      ${m.from_me&&!m.revoked_at&&age<900&&['conversation','extendedTextMessage'].includes(m.msg_type)?`<button class="msg-copy-btn" type="button" data-message-edit="${id}">Edit</button>`:''}
-      ${m.from_me&&!m.revoked_at&&age<216000?`<button class="msg-copy-btn" type="button" data-message-delete="${id}">Delete for everyone</button>`:''}
-      ${row.querySelector('[data-pick-id]')?`<button type="button" class="msg-copy-btn" data-forward="${id}">Forward</button><button type="button" class="msg-copy-btn" data-select-start="${id}">Select multiple</button>`:''}
-    </div>`;
-    button.replaceWith(menu);
-    menu.open=true;
-    menu.firstElementChild.focus({preventScroll:true});
-  }
+  // Read the current row and time limits every time the shared menu opens.
+  const replyToMessage = row=>setComposerReply(row.dataset.dblReply,row.dataset.dblSender,row.dataset.dblSnippet);
+  actions.bind(messagesListEl,'button.message-actions',button=>{
+    const row = button.closest('.msg-row'), chat = state.activeChat;
+    const m = state.messages.find(x=>x.msg_id===row.dataset.dblReply && x.chat_id===chat?.chat_id);
+    if (!m) return;
+    $('conversation-tools').open = false;
+    const id = m.msg_id, age = Date.now()/1000-m.timestamp, text = messageCopyText(m);
+    const own = m.from_me && !m.revoked_at && age>=-5;
+    const options = [
+      ['reply','Reply',()=>replyToMessage(row)],
+      text && ['text','Copy text',()=>copyToClipboard(text)],
+      [m.message_pinned?'unpin':'pin',m.message_pinned?'Unpin':'Pin',()=>toggleMessagePin(id)],
+      liveUI.savable(m) && ['save','Save to Space',()=>liveUI.saveMessages(m),true],
+      liveUI.forwardable(m) && ['forward','Forward',()=>liveUI.forward(id)],
+      row.querySelector('[data-pick-id]') && ['select','Select multiple',()=>liveUI.beginSelection(id)],
+      ['info','Message info',()=>openMessageInfo(id),true],
+      own && age<900 && ['conversation','extendedTextMessage'].includes(m.msg_type) &&
+        ['edit','Edit',()=>archiveUI.open('edit',id)],
+      own && age<216000 && ['delete','Delete for everyone',()=>archiveUI.open('revoke',id),true]
+    ];
+    return options.filter(Boolean).map(([icon,label,run,divider])=>[icon,label,()=>{
+      if (chat.incarnation===state.activeChat?.incarnation && chat.chat_id===state.activeChat?.chat_id) run();
+    },divider]);
+  },replyToMessage);
+
   function renderMessages() {
     messagesListEl.dataset.chat=state.activeChat?.chat_id || '';
     $("older-loader-slot").classList.toggle("hidden", !state.hasOlder);
@@ -1458,7 +1475,7 @@
 
       chunks.push(`
         <div class="msg-row ${isOut ? "out" : "in"}" ${messageAttrs(m)} data-dbl-reply="${escapeHtml(m.msg_id)}" data-dbl-sender="${escapeHtml(replySender)}" data-dbl-snippet="${escapeHtml(replySnippet.slice(0, 100))}">
-          ${(m.media_category ? m.media_status==='saved' : m.text_content)? `<input type="checkbox" class="forward-check" data-pick-id="${escapeHtml(m.msg_id)}" aria-label="Select message to forward">`:''}
+          ${(liveUI.savable(m) || liveUI.forwardable(m))? `<input type="checkbox" class="forward-check" data-pick-id="${escapeHtml(m.msg_id)}" aria-label="Select message">`:''}
           <div class="msg-bubble ${isHighlighted ? "highlighted" : ""}">
             ${senderHtml}
             ${quoteHtml}
@@ -1468,7 +1485,7 @@
             ${changeLabel(m)}
             <div class="msg-footer">
               ${state.chatCategory !== "All" ? `<button type="button" class="msg-copy-btn ${state.chatCategory==='Pinned'?'pin-context':''}" data-context="${escapeHtml(m.msg_id)}">View in chat</button>` : ""}
-              <button type="button" class="message-actions" aria-label="Message actions" aria-expanded="false" title="Reply, pin, info, copy or forward">•••</button>
+              <button type="button" class="message-actions" aria-label="Message actions" aria-expanded="false" aria-haspopup="menu" title="Message actions">•••</button>
               <span class="msg-time">${m.message_pinned?pinMark:''}${escapeHtml(formatTime(m.timestamp))}</span>
               ${isOut?liveUI.tick(m.wa_status,state.activeChat?.is_group,m.media_category==='Voice Notes',{id:m.msg_id,delivered_at:m.wa_delivered_at,read_at:m.wa_read_at,played_at:m.wa_played_at}):''}
             </div>
@@ -3566,18 +3583,11 @@
     $("main-stage").addEventListener("click", async (e) => {
       const context = e.target.closest("[data-context]");
       if (context) { resetMatchSearch(); await loadMessages({targetMsgId:context.dataset.context}); return; }
-      const mutate=e.target.closest('[data-message-edit],[data-message-delete]');if(mutate){mutate.closest('details').open=false;archiveUI.open(mutate.dataset.messageEdit?'edit':'revoke',mutate.dataset.messageEdit||mutate.dataset.messageDelete);return;}
-      for(const menu of messagesListEl.querySelectorAll('.message-actions[open]')) if(!menu.contains(e.target) || e.target.closest('button'))menu.open=false;
-      const actions=e.target.closest('button.message-actions');
-      if(actions){openMessageActions(actions);return;}
-      const pin=e.target.closest('[data-message-pin]');
-      if(pin){await toggleMessagePin(pin.dataset.messagePin);return;}
       const infoBtn = e.target.closest("[data-msg-info]");
       if (infoBtn) {
         openMessageInfo(infoBtn.dataset.msgInfo);
         return;
       }
-      const f=e.target.closest('[data-forward]'); if(f){liveUI.forward(f.dataset.forward);return;}
       const lb = e.target.closest("[data-lightbox-path]");
       if (lb) {
         openLightbox(lb.dataset.lightboxPath, lb.dataset.lightboxTitle, lb.dataset.lightboxSub, lb.dataset.lightboxDrive);
@@ -3588,12 +3598,6 @@
       if (jumpBtn) {
         state.resultScroll = chatListEl.scrollTop;
         selectChat(jumpBtn.dataset.jumpChat, jumpBtn.dataset.jumpMsg || null);
-        return;
-      }
-
-      const replyBtn = e.target.closest("[data-reply-msg]");
-      if (replyBtn) {
-        setComposerReply(replyBtn.dataset.replyMsg, replyBtn.dataset.replySender, replyBtn.dataset.replySnippet);
         return;
       }
 
@@ -3736,22 +3740,6 @@
       }
       updateJumpLatestButton();
     }).observe(messagesViewportEl);
-    messagesListEl.addEventListener('toggle',e=>{
-      const menu=e.target;
-      if (menu.open && menu.matches('details.message-actions') && isMobile())
-        menu.scrollIntoView({block:'nearest',behavior:'instant'});
-    },true);
-
-    // Double-click any message row on desktop to quote-reply
-    messagesListEl.addEventListener("dblclick", (e) => {
-      if (messagesListEl.classList.contains('selecting') ||
-          e.target.closest('button,summary,input,a,audio,video') || window.getSelection()?.toString()) return;
-      const row = e.target.closest("[data-dbl-reply]");
-      if (row) {
-        setComposerReply(row.dataset.dblReply, row.dataset.dblSender, row.dataset.dblSnippet);
-      }
-    });
-
     // Composer & New Message bindings
     $("btn-new-message").addEventListener("click", openNewMessageModal);
     $("btn-empty-new-msg").addEventListener("click", openNewMessageModal);
@@ -3792,7 +3780,7 @@
 
     // Clipboard Paste (Screenshots & Files) anywhere when a chat is active
     window.addEventListener("paste", (e) => {
-      if (state.primaryMode !== 'chats' || !state.activeChat || chatStageEl.classList.contains("hidden")) return;
+      if (actions.opened() || state.primaryMode !== 'chats' || !state.activeChat || chatStageEl.classList.contains("hidden")) return;
       const dt = e.clipboardData;
       if (!dt) return;
       const pastedFiles = [];
@@ -4181,6 +4169,7 @@
 
     // Keyboard shortcuts
     window.addEventListener("keydown", (e) => {
+      if (actions.opened()) return;
       if (state.primaryMode === "spaces" && $("status-modal").classList.contains("hidden") && $("lightbox-modal").classList.contains("hidden")) {
         spacesUI.key(e);
         return;
@@ -4244,10 +4233,10 @@
         if (menu && !chatStageEl.classList.contains('hidden')) {
           menu.open = false; menu.querySelector('summary')?.focus(); return;
         }
+        if (!$('forward-selection').hidden) { liveUI.clearSelection(); return; }
         if (state.replyTarget) { clearComposerReply(); return; }
         if (!isMobile() && state.activeChat && !chatStageEl.classList.contains('hidden')) {
           if (!$('inchat-search-bar').classList.contains('hidden')) { $('btn-close-inchat-search').click(); return; }
-          if (!$('forward-selection').hidden) { liveUI.clearSelection(); return; }
           e.preventDefault(); closeDesktopChat(); return;
         }
       }

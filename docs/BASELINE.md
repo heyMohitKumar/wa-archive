@@ -58,4 +58,6 @@ The archive, Drive backups, pairing/session state, raw test logs and deployment 
 
 ## Private Spaces browser rehearsal
 
+Milestone 4 extends the same two-client rehearsal with synthetic chats, the shared actions menu, the destination picker, batch retries, retained downloads and link checks. Use `node tools/test_spaces_ui.cjs --actions-only` to run only those browser cases in the isolated shell. The full run includes all earlier browser cases. No real WhatsApp session or Drive remote is needed.
+
 For milestone 2 and later, run `node tools/test_spaces_ui.cjs` inside the isolated loopback shell above with Google Chrome available as `google-chrome`. This optional development tool starts an isolated archive and two browser targets with a temporary profile. It exercises case F, including touch, a rejected write and a server restart. Milestone 3 adds synthetic file drop and paste, a lost upload response, file filters, explicit original navigation, live reference removal and retained annotations. It requires only the loopback interface and refuses actual root. Inside the single-user namespace Chrome sees namespace root, so this test uses Chrome's no-sandbox mode there. Use only the isolated synthetic fixture. The tool and Chrome stay out of release exports.

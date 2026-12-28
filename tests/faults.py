@@ -22,7 +22,9 @@ const track=createHook({init(id,type,trigger,resource){
 function fakeSocket(){
   const ev=new EventEmitter();
   ev.process=handler=>{ev.dispatch=handler;};
-  return {ev,registerSocketEndHandler(fn){this.end=fn;}};
+  const ws=new EventEmitter();
+  ws.close=async()=>{ws.isClosed=true;};
+  return {ev,ws,registerSocketEndHandler(fn){this.end=fn;}};
 }
 const lost={'connection.update':{connection:'close',lastDisconnect:{error:{output:{statusCode:408},data:{code:'ECONNRESET'}}}}};
 for(let i=0;i<8;i++){
@@ -189,12 +191,13 @@ const priorSocket=activeSocket, priorSends=sends, privateCalls=[];
 const trap=method=>async()=>{privateCalls.push(method);throw Error('Unexpected WhatsApp operation');};
 activeSocket={...sock,...Object.fromEntries(['sendMessage','relayMessage','sendPresenceUpdate','readMessages',
   'sendReceipt','sendReceipts','presenceSubscribe','chatModify','forwardMessage'].map(k=>[k,trap(k)]))};
-const privatePost=async body=>{
+const privateSubmit=async body=>{
   const r=await fetch(url+'/api/spaces',{method:'POST',headers:{'Content-Type':'application/json',
     'X-Archive-Action':'spaces','X-Archive-Operation':crypto.randomBytes(16).toString('hex')},body:JSON.stringify(body)});
   assert.equal(r.status,200);
-  return (await r.json()).id;
+  return r.json();
 };
+const privatePost=async body=>(await privateSubmit(body)).id;
 const privateEntry=await privatePost({action:'create-entry',space_id:'inbox',text:'Private fixture'});
 await privatePost({action:'update-entry',entry_id:privateEntry,version:1,text:'Edited fixture',pinned:true});
 const privateList=await privatePost({action:'create-checklist',space_id:'inbox',items:[{text:'One'},{text:'Two'}]});
@@ -209,6 +212,16 @@ const directRef=await privatePost({action:'save-message',space_id:'inbox',chat_i
 const retained=await privatePost({action:'save-message',space_id:'inbox',chat_id:group,
   incarnation:stmtGetChat.get(group).incarnation,msg_id:'groupmsg',independent:false});
 await privatePost({action:'update-note',entry_id:retained,version:1,note:'Private annotation'});
+const privateDest=await privatePost({action:'create-space',name:'Batch'});
+const savedBatch=await privateSubmit({action:'batch',operation:'save',destination:privateDest,chat_id:jid,
+  incarnation:stmtGetChat.get(jid).incarnation,items:[{id:'A123456'},{id:'B123456'}]});
+assert(savedBatch.results.every(r=>r.id));
+const copiedBatch=await privateSubmit({action:'batch',operation:'copy',space_id:privateDest,destination:'inbox',
+  items:savedBatch.results.map(({id})=>({id,version:1}))});
+assert(copiedBatch.results.every(r=>r.id));
+const movedBatch=await privateSubmit({action:'batch',operation:'move',space_id:'inbox',destination:privateDest,
+  items:copiedBatch.results.map(({id})=>({id,version:1}))});
+assert.deepEqual(movedBatch.results,copiedBatch.results);
 const uploadDeadline=Date.now()+20000;
 while(Date.now()<uploadDeadline&&!db.prepare("SELECT 1 FROM space_assets WHERE stage='ready'").get())
   await new Promise(r=>setTimeout(r,100));
@@ -221,7 +234,7 @@ await new Promise(setImmediate);
 assert.deepEqual(privateCalls,[]);
 assert.equal(sends,priorSends);
 activeSocket=priorSocket;
-console.log('PASS private entry, reference, group snapshot, file, checklist and link operations produce zero WhatsApp calls');
+console.log('PASS private Save/Copy/Move, reference, group snapshot, file, checklist and link operations produce zero WhatsApp calls');
 const stable=url+'/api/media?'+new URLSearchParams({chat:jid,mid:'A123456'});
 const moving=rename('Fixture Test');
 await new Promise(r=>setImmediate(r));
@@ -464,6 +477,109 @@ assert.equal(inbox.stats().totalMessages,db.prepare('SELECT count(*) FROM messag
 assert.equal(db.prepare('SELECT count(*) FROM messages_fts WHERE chat_id=?').pluck().get(group),1);
 assert.equal(db.pragma('integrity_check',{simple:true}),'ok');
 console.log('PASS local rclone cleanup, index refresh, retained private files, totals and reincarnation');
+
+// G. Drive the real socket event handlers with synthetic self-addressed stanzas.
+const account=sock.user.id, alias='12025550999@lid';
+async function reconnectNotes(){
+  await startWhatsAppSocket();
+  activeSocket.user={...sock.user,lid:alias};
+  for(const k of ['sendMessage','relayMessage','readMessages','sendPresenceUpdate','sendReceipt','forwardMessage'])
+    activeSocket[k]=trap(k);
+}
+await reconnectNotes();
+const notesEvent=(id,text,remoteJid=account)=>({
+  key:{remoteJid,id,fromMe:true},messageTimestamp:now,pushName:'You (Notes)',
+  message:typeof text==='string'?{conversation:text}:text});
+async function arrive(m,{type='notify',frame=true,requestId}={}){
+  if(frame)activeSocket.ws.emit('CB:message',{attrs:{id:m.key.id,from:account,recipient:m.key.remoteJid,
+    ...(type==='append'?{offline:'1'}:{})},content:[{tag:'enc'}]});
+  await activeSocket.ev.dispatch({'messages.upsert':{messages:[m],type,requestId}});
+}
+const setting=async (space_id,data)=>privatePost({action:'update-space',space_id,
+  version:db.prepare('SELECT version FROM spaces WHERE id=?').pluck().get(space_id),...data});
+const reading=await privatePost({action:'create-space',name:'Reading'});
+const hindi=await privatePost({action:'create-space',name:'विचार'});
+await setting(reading,{hashtag:'Read'});
+await setting(hindi,{hashtag:'#क़लम_१'});
+const routed=(id)=>db.prepare('SELECT e.* FROM space_entries e JOIN space_sources s ON e.id=s.entry_id WHERE s.message=? AND s.hidden_tags IS NOT NULL').all(id);
+const detailOf=async id=>(await (await fetch(url+'/api/spaces/entries/'+id)).json()).entry;
+const firstNote=notesEvent('self-multiple',' \t#READ #unknown #क़लम_१ #Read\nKeep this #Read',alias);
+await arrive(firstNote);
+const choices=routed('self-multiple');
+assert.deepEqual(new Set(choices.map(c=>c.space_id)),new Set([reading,hindi]));
+for(const c of choices){
+  const entry=await detailOf(c.id);
+  assert.equal(entry.kind,'reference');
+  assert.equal(entry.source.text,'#unknown Keep this #Read');
+  assert.equal(entry.original.chat_id,account);
+}
+assert.equal(row('self-multiple',account).text_content,firstNote.message.conversation);
+const only=notesEvent('caption',{imageMessage:{...incoming('x').message.imageMessage,caption:'#rEaD'}});
+await arrive(only);
+const caption=routed('caption');
+assert.equal(caption.length,1);
+await idle();
+const fileRef=await detailOf(caption[0].id);
+assert.equal(fileRef.source.text,'');
+assert.equal(row('caption',account).text_content,'#rEaD');
+assert(Buffer.from(await (await fetch(url+fileRef.source.file.url)).arrayBuffer()).equals(png));
+assert.equal((await (await fetch(url+'/api/spaces/'+reading+'/entries?q=%23rEaD')).json()).entries.some(e=>e.id===fileRef.id),false);
+await arrive(only);
+assert.equal(routed('caption').length,1);
+const otherSelf=notesEvent('spoof','#read false peer',jid);
+const wrongAlt=notesEvent('wrong-alt','#read other account');
+wrongAlt.key.remoteJidAlt=jid;
+const inbound=notesEvent('inbound','#read inbound');
+inbound.key.fromMe=false;
+for(const m of [otherSelf,wrongAlt,inbound,notesEvent('quote',{extendedTextMessage:{text:'Reply',contextInfo:{
+  quotedMessage:{conversation:'#read'},stanzaId:'quoted-id'}}}),
+  notesEvent('forward',{extendedTextMessage:{text:'#read',contextInfo:{isForwarded:true}}}),
+  notesEvent('score',{extendedTextMessage:{text:'#read',contextInfo:{forwardingScore:1}}}),
+  ...['#unknown','#reading','#read.','Later #read','https://example.test/#read','untagged'].map((s,i)=>notesEvent('miss'+i,s))]){
+  await arrive(m);
+  assert.equal(routed(m.key.id).length,0);
+}
+await setting(reading,{archived:true});
+await arrive(notesEvent('paused','#read invisible'));
+await setting(reading,{archived:false,name:'Renamed'});
+await arrive(notesEvent('paused','#read invisible'));
+assert.equal(routed('paused').length,0);
+for(const [id,options] of [['import',{type:'append',frame:false}],['recovery',{requestId:'past'}],['buffered',{frame:false}]]){
+  await arrive(notesEvent(id,'#read old'),options);
+  assert.equal(routed(id).length,0);
+}
+await activeSocket.ev.dispatch({'messaging-history.set':{messages:[notesEvent('historical','#read archive'),firstNote]}});
+await arrive(notesEvent('historical','#read archive'));
+assert.equal(routed('historical').length,0);
+await setting(reading,{hashtag:'unknown'});
+await arrive(notesEvent('miss0','#unknown'));
+assert.equal(routed('miss0').length,0);
+await arrive(notesEvent('new-mapping','#unknown future'));
+assert.equal(routed('new-mapping').length,1);
+await setting(reading,{hashtag:''});
+await arrive(notesEvent('disabled','#unknown ignored'));
+assert.equal(routed('disabled').length,0);
+await setting(reading,{hashtag:'read'});
+await arrive(notesEvent('caption',{protocolMessage:{key:only.key,editedMessage:{conversation:'#क़लम_१ changed'},timestampMs:(now+1)*1000}}));
+assert.equal((await detailOf(fileRef.id)).source.text,'#क़लम_१ changed');
+assert.deepEqual(routed('caption').map(e=>e.space_id),[reading]);
+await privatePost({action:'delete-entry',entry_id:choices[0].id,version:1,confirm:choices[0].id});
+activeSocket.end();
+await reconnectNotes();
+await arrive({...firstNote,key:{...firstNote.key,remoteJid:account}},{type:'append'});
+assert.deepEqual(routed('self-multiple').map(e=>e.id),[choices[1].id]);
+await arrive(notesEvent('offline','#read new offline'),{type:'append'});
+assert.equal(routed('offline').length,1);
+await processIncomingMessage(activeSocket,notesEvent('own-commit','#read local commit'),false,true);
+assert.equal(routed('own-commit').length,1);
+const manualSave=()=>privatePost({action:'save-message',space_id:reading,chat_id:account,
+  incarnation:stmtGetChat.get(account).incarnation,msg_id:'offline'});
+const repeated=[await manualSave(),await manualSave()];
+assert.equal(new Set([...repeated,routed('offline')[0].id]).size,3);
+for(const id of repeated)assert.equal((await detailOf(id)).source.text,'#read new offline');
+assert.deepEqual(privateCalls,[]);
+activeSocket.end();
+console.log('PASS G self-chat identity, aliases, Hindi, multiple tags, caption bytes, archive, edits, offline delivery, replay, history and manual repeats');
 process.exit(0);
 '''
     (root/'server.js').write_text(code)

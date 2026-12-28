@@ -22,6 +22,7 @@ import {disconnectInfo,retryDelay} from './socket-retry.js';
 import {spaceSources} from './space-sources.js';
 import {spaceStorage,spaceReader} from './space-storage.js';
 import {migrateSpaces, installSpaces, validateSpaces} from './spaces.js';
+import {noteArrivals,noteRouter} from './space-routing.js';
 import { installSearchIndex, substringFilter, chatMatches } from './archive-search.js';
 import { videoPairLookup, withVideoAssociation } from './video-pairs.js';
 import Database from "better-sqlite3";
@@ -2402,7 +2403,16 @@ const changes=messageChanges({db,canonical:canon,notify:broadcastSSE,dirty:(c,m)
   forgotten:(c,id)=>erasure.replay(c,id),
   originalKey:r=>r.wa_key?{...JSON.parse(r.wa_key),id:r.msg_id,fromMe:true}:{remoteJid:r.chat_id,id:r.msg_id,fromMe:true},
   readText:editText});
-const archiveInsert=db.transaction((r,name,key,historySnapshot=false,arrival=false)=>{
+const routeNote=noteRouter(db);
+function noteEvent(sock,msg,chat,fresh) {
+  const key=msg.key, account=normalizePnJid(sock?.user?.id);
+  const realSelf=jid=>!!jid && jid!=='me' && isSelfJid(sock,jid);
+  if (!account || key?.fromMe!==true || chat.is_group || chat.chat_id!==account ||
+      !realSelf(key.remoteJid) || [key.remoteJidAlt,key.participant,msg.message?.deviceSentMessage?.destinationJid]
+        .some(jid=>jid && !realSelf(jid))) return null;
+  return {fresh};
+}
+const archiveInsert=db.transaction((r,name,key,historySnapshot=false,arrival=false,notes=null)=>{
   const c=stmtGetChat.get(r.chat_id);if(!c||erasure.replay(r.chat_id,r.msg_id))return;
   const existed=stmtCheckArchive.get(r.chat_id,r.msg_id);
   stmtInsertMessage.run(r);
@@ -2413,6 +2423,8 @@ const archiveInsert=db.transaction((r,name,key,historySnapshot=false,arrival=fal
   if(existed)stmtDeleteFts.run(r.msg_id,r.chat_id);stmtInsertFts.run(r.msg_id,r.chat_id,name,r.sender_name,r.text_content||'',r.file_name||'');
   const mutated=changes.flush(r.chat_id,r.msg_id);
   inbox.touch(r.chat_id,r.msg_id);
+  if (notes && !existed && routeNote(c,r,notes.fresh && !historySnapshot && !mutated))
+    queueMicrotask(()=>emitSSE({type:'spaces_changed'}));
   if(arrival&&!historySnapshot&&!existed&&!mutated&&r.from_me===0&&c.is_group===0&&!c.archived_at)return c.incarnation;
 });
 const stmtCheckArchive=db.prepare('SELECT 1 FROM messages WHERE chat_id=? AND msg_id=?');
@@ -2601,7 +2613,7 @@ async function archiveMutation(sock,msg,key,kind,stamp,body,history){
   }
   changes.event(key,kind,stamp,body,dest);
 }
-async function processIncomingMessage(sock, msg, isHistorySync = false, localCommit=false, historySnapshot=isHistorySync,arrival=false) {
+async function processIncomingMessage(sock, msg, isHistorySync = false, localCommit=false, historySnapshot=isHistorySync,arrival=false,noteArrival=localCommit) {
   if(msg?.key?.remoteJid){
     if(expiredGroupMessage(msg.key.remoteJid,msg.messageTimestamp))return;
     const dest=msg.message?.deviceSentMessage?.destinationJid;if(msg.key.fromMe && isSelfJid(sock,msg.key.remoteJid) && typeof dest==='string' && /@(?:bot|lid|s\.whatsapp\.net)$/.test(dest) && !isSelfJid(sock,dest))msg={...msg,key:{...msg.key,remoteJid:dest,remoteJidAlt:undefined}};
@@ -2792,7 +2804,10 @@ async function processIncomingMessage(sock, msg, isHistorySync = false, localCom
     file_name: finalFileName,
     mime_type: mimeType,
     raw_message: JSON.stringify(withVideoAssociation(content,msg.message), BufferJSON.replacer)
-  },chatMeta.display_name,msg.key,historySnapshot,arrival&&!isHistorySync&&!editedTargetId&&!placeholder&&!msg.archiveUnavailable);
+  },chatMeta.display_name,msg.key,historySnapshot,arrival&&!isHistorySync&&!editedTargetId&&!placeholder&&!msg.archiveUnavailable,
+    noteEvent(sock,msg,chatMeta,noteArrival && !editedTargetId && !msg.archiveUnavailable &&
+      !mediaObj?.contextInfo?.isForwarded && !(mediaObj?.contextInfo?.forwardingScore>0) &&
+      (contentType==='conversation' || contentType==='extendedTextMessage' || (mediaCategory && mediaObj?.caption))));
   if(alertInstance)inbox.arrival(chatMeta.chat_id,alertInstance,targetMsgId,notificationPreview(textContent,mediaCategory));
   if(fromMe&&!historySnapshot&&Date.now()/1000-dateParts.epochSeconds<180 && recovery.valid(chatMeta.chat_id)){
     const ctx=mediaObj?.contextInfo;const same=!ctx?.remoteJid||jidNormalizedUser(ctx.remoteJid)===chatMeta.chat_id;
@@ -2969,7 +2984,12 @@ async function startWhatsAppSocket() {
   activeSocket = sock;
   sock.registerSocketEndHandler(keyStore.close);
   const ingress=liveArrivals(j=>isSelfJid(sock,j));
-  sock.ws?.on('CB:message',node=>{if(sock===activeSocket&&sseClients.size)ingress.frame(node);});
+  const notes=noteArrivals(j=>j!=='me' && isSelfJid(sock,j));
+  sock.ws?.on('CB:message',node=>{
+    if (sock!==activeSocket) return;
+    if (sseClients.size) ingress.frame(node);
+    notes.frame(node);
+  });
   sock.ev.on?.('connection.update',u=>{if(u.connection==='close'||u.receivedPendingNotifications===false)ingress.ready(false);else if(u.receivedPendingNotifications===true)ingress.ready(true);});
   sock.ws?.on('frame',node=>{if(sock===activeSocket)recovery.frame(node);});
   // rc14 returns before emitting messages.upsert for msmsg and bot_unavailable_fanout.
@@ -3096,7 +3116,8 @@ async function startWhatsAppSocket() {
         if(restored!==undefined){if(restored)await processIncomingMessage(sock,restored,true);continue;}
         if(m.messageStubType===WAMessageStubType.CIPHERTEXT && m.messageStubParameters?.some(x=>typeof x==='string'&&/no matching sessions|no session record|bad mac/i.test(x)))recovery.failedEcho(m.key);
         recovery.decoded('upsert',m);
-        await processIncomingMessage(sock, m, isAppend,false,false,ingress.take(events['messages.upsert'],m));
+        await processIncomingMessage(sock, m, isAppend,false,false,ingress.take(events['messages.upsert'],m),
+          notes.take(events['messages.upsert'],m));
       }
       if (isAppend && events["messages.upsert"].messages?.length) {
         broadcastSSE({ type: "history_sync" });
@@ -4782,7 +4803,7 @@ async function sendArchivedFile({targetJid,tmpUploadFile,origFileName,mimeType,c
       file_name: built.finalFileName,
       mime_type: mimeType,
       raw_message: JSON.stringify(sentContent || sentMsg.message || {}, BufferJSON.replacer)
-    },chatMeta.display_name,sentMsg.key);
+    },chatMeta.display_name,sentMsg.key,false,false,noteEvent(sendingSocket,sentMsg,chatMeta,!forwarded));
 
     dirtyTranscripts.add(`${chatMeta.chat_id}|||${dateParts.yearMonth}`);
     triggerMediaCopy();

@@ -22,8 +22,8 @@ KIT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 APP=/opt/wa-archiver DATA=/var/lib/wa-archive ENVFILE=/etc/wa-archiver.env
 CONFIG=$USER_HOME/.config/rclone/rclone.conf
 units=(wa-rclone-media.service wa-archiver.service)
-public=(index.html spaces.js spaces.css app.js conversation.js archive-tools.js sidebar.js desktop-alerts.js notification-worker.js styles.css manifest.webmanifest favicon.ico icon-32.png icon-192.png icon-512.png apple-touch-icon.png)
-modules=(spaces.js space-sources.js space-storage.js space-files.js archive-search.js server.js socket-retry.js video-pairs.js live-chat.js archive-changes.js profile-cache.js inbox.js erase-store.js erasure.js bot-content.js bot-recovery.js baileys-bot-compat.js direct-alerts.js archive-utils.js archive-storage.js group-retention.js)
+public=(index.html spaces.js spaces.css space-actions.js space-actions.css app.js conversation.js archive-tools.js sidebar.js desktop-alerts.js notification-worker.js styles.css manifest.webmanifest favicon.ico icon-32.png icon-192.png icon-512.png apple-touch-icon.png)
+modules=(spaces.js space-routing.js space-sources.js space-storage.js space-files.js archive-search.js server.js socket-retry.js video-pairs.js live-chat.js archive-changes.js profile-cache.js inbox.js erase-store.js erasure.js bot-content.js bot-recovery.js baileys-bot-compat.js direct-alerts.js archive-utils.js archive-storage.js group-retention.js)
 tests=(spaces.test.js search.test.js bot.test.js inbox.test.js direct-alerts.test.js archive-features.test.js storage.test.js group-retention.test.js socket-retry.test.js)
 files=(package.json package-lock.json "${modules[@]}" "${public[@]/#/public/}" "${tests[@]/#/tests/}" tests/faults.py install/validate-auth.py install/validate-db.cjs)
 for f in "${files[@]}" "${units[@]/#/services/}"; do [[ -f $KIT/$f && -s $KIT/$f ]] || die "Incomplete project kit: missing or empty $f"; done

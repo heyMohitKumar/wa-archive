@@ -2225,11 +2225,9 @@ mark.hl {
 .msg-info-note {font-size:11.5px;color:var(--text-muted);line-height:1.4;}
 .destructive {background:var(--danger);}
 #lightbox-stage {touch-action:none;} #lightbox-img {user-select:none;-webkit-user-drag:none;}
-#forward-selection:not([hidden]) {display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:var(--bg-surface);border-bottom:1px solid var(--border);padding:7px 12px;}
-#selection-count {flex:1;font-size:13px;}
-.forward-check {display:none;accent-color:var(--accent);width:19px;height:19px;flex:none;}
-.selecting .forward-check {display:block;align-self:center;}
-.selecting .msg-row {gap:6px;} .selecting .msg-row:has(.forward-check) {cursor:pointer;}
+.forward-check,.entry-check {display:none;accent-color:var(--accent);width:19px;height:19px;flex:none;}
+.selecting :is(.forward-check,.entry-check) {display:block;align-self:center;}
+.selecting .msg-row {gap:6px;} .selecting .msg-row:has(.forward-check,.entry-check) {cursor:pointer;}
 .selecting .message-actions {display:none;} .selecting .picked {background:var(--accent-soft);border-radius:10px;}
 .selecting .picked .msg-bubble {border-color:var(--accent);}
 .chat-header {position:relative;z-index:12;}
@@ -2255,11 +2253,7 @@ mark.hl {
 .conversation-menu fieldset label {color:var(--text-primary);display:flex;align-items:center;gap:6px;min-height:30px;}
 .conversation-menu input {accent-color:var(--accent);}
 .msg-footer {flex-wrap:wrap;gap:4px;}
-.message-actions {margin-inline-end:auto;min-width:30px;}
-.message-actions summary, button.message-actions {list-style:none;color:var(--text-secondary);cursor:pointer;padding:0 5px;letter-spacing:1px;line-height:24px;width:max-content;}
-.message-actions summary::-webkit-details-marker {display:none;}
-.message-actions>div {display:flex;flex-wrap:wrap;gap:2px;}
-.message-actions .msg-copy-btn {opacity:1;border-radius:5px;color:var(--text-primary);padding:4px 6px;}
+button.message-actions {margin-inline-end:auto;min-width:30px;color:var(--text-secondary);padding:0 5px;letter-spacing:1px;line-height:24px;width:max-content;}
 .msg-time {margin-inline-start:auto;}
 .wa-tick {display:inline-flex;align-items:center;color:var(--text-secondary);font-size:12px;padding:1px 3px;border-radius:4px;}
 .wa-tick-btn {cursor:pointer;transition:background 0.14s ease;}
@@ -2335,9 +2329,7 @@ mark.hl {
   .messages-viewport {min-height:0;}.composer-textarea {min-height:42px;}
   .conversation-menu {max-height:calc(var(--wa-height,100dvh) - 80px);}
   .msg-copy-btn {min-height:32px;font-size:12px;}
-  .message-actions summary, button.message-actions {min-width:36px;line-height:32px;text-align:center;}
-  .message-actions .msg-copy-btn {background:var(--quote-bg);padding:5px 9px;min-height:36px;}
-  .message-actions>div {gap:5px;}
+  button.message-actions {min-width:40px;line-height:36px;text-align:center;}
   .forward-form input {font-size:16px;}
   .msg-bubble:has(.att-doc-card) {width:min(88%,30rem);}
   .att-doc-title,.vault-card-title {
@@ -2503,10 +2495,6 @@ mark.hl {
   .short-view .nav-item {flex-direction:column;gap:0;}
   .short-view .nav-icon {height:24px;}
   .nav-item {font-size:11px;}
-  #forward-selection:not([hidden]):has(#download-selected:not([hidden])) {display:grid;grid-template-columns:1fr auto;}
-  #forward-selection #selection-count {text-align:right;}
-  #forward-selection button {min-height:34px;}
-  #clear-selection {justify-self:start;}
 }
 @media (max-width:820px) and (max-height:680px) {
   .sidebar-top:has(.adv-search-panel:not(.hidden)) .brand-row {display:none;}
