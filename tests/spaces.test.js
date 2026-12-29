@@ -756,7 +756,11 @@ test('J: long originals, hidden completed items, Hindi, links, references, snaps
     assert.equal(all.find(r=>r.msg_id).document_name,name);
     assert.ok(all.filter(r=>r.id).every(r=>r.source.file.name===name));
     assert.equal((await lookup({category:'Documents',q:'लेखा tail'})).length,3);
-    assert.equal((await lookup({category:'SavedFiles',q:suffix})).length,3);
+    // The snapshot is searchable as soon as it exists. SavedFiles excludes
+    // it while the worker is still capturing the independent bytes.
+    await until(()=>db.prepare("SELECT 1 FROM space_assets WHERE stage='ready'").get(),'search attachment');
+    const saved=await lookup({category:'SavedFiles',q:suffix});
+    assert.deepEqual(saved.map(r=>r.msg_id||r.id).sort(),[body.msg_id,ref,copy].sort());
     assert.equal((await lookup({category:'Links'})).length,4);
     assert.equal((await lookup({scope:'spaces',q:'भीतर annotation'})).length,2);
     assert.equal((await lookup({q:'quoted-never'})).length,0);
@@ -779,7 +783,6 @@ test('J: long originals, hidden completed items, Hindi, links, references, snaps
     assert.equal((await lookup({category:'Links'})).length,2);
     await app.post({action:'update-checklist',entry_id:id,version:2,items:[{id:item.id,text:'new value'}]});
     assert.deepEqual(await lookup({q:'आवश्यक'}),[]);
-    await until(()=>db.prepare("SELECT 1 FROM space_assets WHERE stage='ready'").get(),'search attachment');
     db.exec('DELETE FROM messages');
     assert.deepEqual(await lookup({q:'renamed'}),[]);
     assert.equal((await lookup({q:'annotation'})).length,2);
@@ -940,6 +943,8 @@ test('C: capture hold, restart, interrupted upload, verified retry and identity-
     assert.equal(asset().stage,'capture');
     const waiting = (await readEntry(app,id)).source.file;
     assert.equal(waiting.stage,'capture'); assert.equal(waiting.retrying,true); assert.equal(waiting.url,null);
+    const savedFiles=async()=>(await find(app,{scope:'spaces',category:'SavedFiles'})).rows.map(r=>r.id);
+    assert.deepEqual(await savedFiles(),[],'a pending capture is not a saved file');
     assert.equal((await fetch(fileUrl(app,id))).status,404);
     await erase(app,409);
     const deferred = await expire();
@@ -970,6 +975,7 @@ exit 1
     assert.ok(fs.readFileSync(local).equals(pdf));
     assert.equal(asset().stage,'upload');
     assert.equal(asset().remote_id,null);
+    assert.deepEqual(await savedFiles(),[id],'verified staged bytes are searchable before upload');
     assert.equal((await app.get('/inbox/entries')).entries.length,1);
     await download(app,id);
     const range = await fetch(fileUrl(app,id),{headers:{Range:'bytes=3-29'}});
