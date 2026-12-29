@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {createInterface} = require('node:readline');
-const {randomBytes} = require('node:crypto');
+const {createHash,randomBytes} = require('node:crypto');
 const {setTimeout:delay} = require('node:timers/promises');
 const Database = require('better-sqlite3');
 
@@ -24,6 +24,7 @@ const env = {PATH:process.env.PATH,HOME:root,TMPDIR:root,LANG:'C.UTF-8',TZ:'Asia
   RCLONE_SERVE_URL:'http://127.0.0.1:1'};
 const run = (cmd,...args)=>execFileSync(cmd,args,{cwd:src,env,encoding:'utf8'}).trim();
 const validate = db=>run(process.execPath,path.join(app,'install/validate-db.cjs'),db);
+const sha256 = bytes=>createHash('sha256').update(bytes).digest('base64');
 function kit(name,sha) {
   const dir=path.join(root,name);
   console.log(run('python3','-B','tools/release_kit.py',sha,dir));
@@ -105,7 +106,8 @@ async function test() {
     const month=new Date(Date.now()+330*60000).toISOString().slice(0,7);
     db.prepare("INSERT INTO messages(chat_id,msg_id,year_month,timestamp,text_content,media_category,media_rel_path,file_name,mime_type,raw_message,message_pinned) "+
       "VALUES(?,'item',?,?,'legacy receipt','Documents',?,'held.pdf','application/pdf',?,1)")
-      .run(group,month,Math.floor(Date.now()/1000),rel,JSON.stringify({documentMessage:{fileName:'legacy-original.pdf',fileLength:pdf.length}}));
+      .run(group,month,Math.floor(Date.now()/1000),rel,JSON.stringify({documentMessage:{fileName:'legacy-original.pdf',
+        fileLength:pdf.length,fileSha256:{type:'Buffer',data:sha256(pdf)}}}));
     db.prepare("INSERT INTO messages_fts(chat_id,msg_id,text_content) VALUES(?,'item','legacy receipt')").run(group);
     db.prepare("INSERT INTO storage_jobs(chat,instance,kind,src,dst,info,due) VALUES(?,?,'file',?,?,?,?)")
       .run(group,incarnation,rel,rel.replace('held','new'),JSON.stringify({mid:'item'}),Date.now()+3600000);
@@ -113,7 +115,17 @@ async function test() {
     await db.backup(legacy);
   });
   validate(legacy);
-  apply(old,rc);
+  // The December file rollback is safe here only because the candidate
+  // has never opened this data. Later, use the compatible fallback instead.
+  const originalDb=path.join(data,'db','archive.sqlite');
+  const before=sha256(fs.readFileSync(originalDb));
+  const upgrade=apply(old,rc);
+  update('rollback','--version',upgrade);
+  assert.equal(sha256(fs.readFileSync(originalDb)),before);
+  assert.ok(fs.readFileSync(media).equals(pdf));
+  validate(originalDb);
+  assert.equal(apply(old,rc),upgrade);
+  console.log('PASS December code rollback before migration and reapplication of the reviewed plan');
   validate(legacy);
   const snapshot=path.join(root,'snapshot.sqlite');
   const verifyLegacy=async(db,url)=>{
@@ -132,6 +144,24 @@ async function test() {
     assert.deepEqual((await get('/api/search?pins=1&scope=groups&q=original.pdf')).map(r=>r.msg_id),['item']);
     return get;
   };
+  async function recoverOriginal(db,url,dir) {
+    const file=path.join(dir,'media_outbox',rel);
+    assert(!fs.existsSync(file));
+    const original=db.prepare(`SELECT m.raw_message FROM messages m JOIN chats c USING(chat_id)
+      JOIN storage_jobs j ON j.chat=c.chat_id AND j.instance=c.incarnation AND j.src=m.media_rel_path
+      WHERE c.chat_id=? AND j.kind='file' AND m.msg_id=json_extract(j.info,'$.mid') AND j.src=?`).get(group,rel);
+    assert.ok(original,'the queued move must still belong to this message and conversation incarnation');
+    const metadata=JSON.parse(original.raw_message).documentMessage;
+    const held=fs.readFileSync(media);
+    assert.equal(held.length,metadata.fileLength);
+    assert.equal(sha256(held),metadata.fileSha256.data);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,held,{flag:'wx'});
+    const response=await fetch(url+'/api/media?'+new URLSearchParams({chat:group,mid:'item',download:'1'}));
+    assert.equal(response.status,200);
+    assert.ok(Buffer.from(await response.arrayBuffer()).equals(pdf));
+    assert.deepEqual(db.prepare('SELECT * FROM storage_jobs').all(),[job]);
+  }
   const verify=async(db,url,dir)=>{
     const get=await verifyLegacy(db,url);
     const owner=db.prepare('SELECT a.* FROM space_assets a JOIN space_sources s ON s.asset=a.id WHERE s.entry_id=?');
@@ -177,7 +207,7 @@ async function test() {
       assert.ok(fs.readFileSync(local).equals(upload));
       return;
     }
-    assert(!fs.existsSync(path.join(dir,'media_outbox',rel)));
+    await recoverOriginal(db,url,dir);
     assert(!fs.existsSync(local));
     const remote=path.join(drive,asset.remote_path);
     fs.renameSync(remote,remote+'.held');
@@ -202,13 +232,14 @@ async function test() {
   update('rollback','--version',version);
   await serve(verify);
   console.log('PASS compatible rollback and return to candidate with the migrated data and files');
-  await restore(legacy,async(db,url)=>{
+  await restore(legacy,async(db,url,dir)=>{
     await verifyLegacy(db,url);
+    await recoverOriginal(db,url,dir);
     assert.equal(db.prepare('SELECT count(*) FROM space_entries').pluck().get(),0);
     assert.equal((await fetch(url+link)).status,404);
   });
   await restore(snapshot,verify);
-  console.log('PASS both database formats, absent backing files, preserved upload job and separate byte recovery');
+  console.log('PASS both database formats, missing backing files, job ownership and byte recovery from both outboxes');
 }
 test().catch(err=>{console.error(err);process.exitCode=1;}).finally(()=>{
   fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
