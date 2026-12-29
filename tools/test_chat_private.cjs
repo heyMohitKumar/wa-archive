@@ -237,12 +237,15 @@ module.exports=async ({url,env,call,evaluate,wait,click,visible,tap,size,value,e
 
     const note='#private-note', editor=note+'-input', primary=note+'-primary';
     const privateText='Note only marker\nजाँच <em>literal</em>';
+    const sendsBeforeNotes=await evaluate('submissions.length');
     await click('#btn-toggle-inspector');
     await click('#private-note-open');
     await value(editor,privateText);
     await click(primary);
     await closed(note);
     await visible('#private-note-shortcut');
+    assert(!String(await text(row(b))).includes('Note only marker'));
+    assert.equal(await field(input),'');
     await focus(phone);
     await visible('#private-note-shortcut');
     await tap('#private-note-shortcut');
@@ -257,6 +260,7 @@ module.exports=async ({url,env,call,evaluate,wait,click,visible,tap,size,value,e
     await tap(primary);
     await closed(note);
     await focus(desktop);
+    assert.equal(await evaluate('submissions.length'),sendsBeforeNotes);
     await click('#btn-close-inspector');
     await click('#private-note-shortcut');
     await wait(element('#private-note-body')+".textContent==='Edited on phone'");
@@ -279,6 +283,7 @@ module.exports=async ({url,env,call,evaluate,wait,click,visible,tap,size,value,e
     assert.equal(await text(primary),'Delete permanently');
     await click(primary);
     await closed(note);
+    assert.equal(await evaluate('submissions.length'),sendsBeforeNotes);
     await focus(phone);
     await wait(element('#private-note-shortcut')+'.hidden');
     assert.equal(db.prepare('SELECT count(*) FROM chat_notes WHERE chat_id=?').pluck().get(b),0);

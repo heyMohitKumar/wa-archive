@@ -47,6 +47,8 @@ async function run() {
     '--no-first-run','--remote-debugging-pipe','--user-data-dir='+path.join(dir,'chrome'),'about:blank'],
     {env:{...env,FONTCONFIG_FILE:process.env.FONTCONFIG_FILE},stdio:['ignore','ignore','ignore','pipe','pipe']});
   const pending = new Map(), errors = [], actions = [];
+  const noteEvents = new Set();
+  let alerts=0;
   function disconnected() {
     for (const task of pending.values()) task.reject(Error('Chromium disconnected'));
     pending.clear();
@@ -76,6 +78,17 @@ async function run() {
       if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
       if (m.method === 'Network.requestWillBeSent' && m.params.request.method === 'POST')
         actions.push(new URL(m.params.request.url).pathname);
+      if (m.method === 'Network.eventSourceMessageReceived') {
+        // Only inbox deltas with an alert feed desktop notifications. A
+        // note event is an invalidation for its owner, never a body preview.
+        const event=JSON.parse(m.params.data);
+        if (event.type==='inbox_delta') alerts+=event.items.filter(item=>item.alert).length;
+        if (event.type==='chat_note') {
+          noteEvents.add(m.sessionId);
+          if (Object.keys(event).sort().join()!=='chat_id,incarnation,type')
+            errors.push('Unexpected private note event fields');
+        }
+      }
     }
   });
   async function evaluate(expression) {
@@ -137,7 +150,12 @@ async function run() {
     front:async id=>{sessionId=id;await call('Page.bringToFront');}
   });
   const exerciseActions = ()=>exercise('./test_space_actions.cjs');
-  const privacy = ()=>exercise('./test_chat_private.cjs');
+  async function privacy() {
+    await exercise('./test_chat_private.cjs');
+    assert(noteEvents.has(desktop) && noteEvents.has(phone),'Both tabs must receive note invalidations');
+    assert.equal(alerts,0);
+    console.log('PASS I both tabs received only note ownership metadata and zero desktop notification alerts');
+  }
   const search = ()=>exercise('./test_search_ui.cjs');
   async function finish() {
     assert.deepEqual(errors,[]);
