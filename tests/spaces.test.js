@@ -842,7 +842,7 @@ test('J: long originals, hidden completed items, Hindi, links, references, snaps
 
 function deleteMessages(app,{chat_id,incarnation,msg_id},ids=[msg_id]){
   return fetch(app.url+'/api/message-delete',{method:'POST',headers:{'Content-Type':'application/json',
-    'X-Archive-Action':'message-delete'},body:JSON.stringify({chat_id,incarnation,ids,confirm:chat_id,everyone:false})});
+    'X-Archive-Action':'message-delete'},body:JSON.stringify({chat_id,incarnation,ids,confirm:chat_id})});
 }
 for (const removal of ['expire','delete','message deletion']) {
   test('B/E: three intentional group saves share one PDF through source '+removal+' and last-owner cleanup',async t=>{

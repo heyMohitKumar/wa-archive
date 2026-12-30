@@ -659,7 +659,10 @@ console.log('PASS G self-chat identity, aliases, Hindi, multiple tags, caption b
 // Message deletion uses the real HTTP and archive paths with a fake sender.
 const eraseSelection=(chat_id,ids,extra={},header='message-delete')=>fetch(url+'/api/message-delete',{
   method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':header},
-  body:JSON.stringify({chat_id,incarnation:stmtGetChat.get(chat_id).incarnation,ids,confirm:chat_id,everyone:false,...extra})});
+  body:JSON.stringify({chat_id,incarnation:stmtGetChat.get(chat_id).incarnation,ids,confirm:chat_id,...extra})});
+const revokeMessage=(chat_id,id)=>fetch(url+'/api/message-action',{
+  method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':'message'},
+  body:JSON.stringify({chat_id,id,action:'revoke'})});
 const deleteRequests=[];
 activeSocket.sendMessage=async(jid,payload)=>{
   deleteRequests.push({jid,payload});
@@ -679,34 +682,43 @@ addText(group,'group-remove');
 addText(group,'incoming-remove',0);
 addText(group,'old-remove',1,now-216010);
 addText(group,'uncertain-delete');
-addText(group,'before-failure');
+addText(group,'group-revoke');
 addText(jid,'group-remove');
 const owner=stmtGetChat.get(group);
 assert.equal((await eraseSelection(group,['group-remove'],{},'message')).status,403);
 for(const [change,status] of [[{ids:[]},400],[{ids:Array.from({length:51},(_,i)=>String(i))},400],
-    [{ids:['group-remove','group-remove']},400],[{everyone:1},400],[{confirm:jid},400],[{incarnation:'stale'},409],
-    [{ids:['group-remove','missing']},409],[{ids:['group-remove','incoming-remove']},409],[{ids:['old-remove']},409]]){
-  assert.equal((await eraseSelection(group,['group-remove'],{everyone:true,...change})).status,status);
+    [{ids:['group-remove','group-remove']},400],[{everyone:1},400],[{everyone:true},400],[{everyone:'false'},400],
+    [{confirm:jid},400],[{incarnation:'stale'},409],[{ids:['group-remove','missing']},409]]){
+  assert.equal((await eraseSelection(group,['group-remove'],change)).status,status);
 }
 assert.deepEqual(deleteRequests,[]);
-assert(row('group-remove',group));
-const failedDelete=await eraseSelection(group,['before-failure','uncertain-delete'],{everyone:true});
-assert.equal(failedDelete.status,502);
-assert.match((await failedDelete.json()).error,/1 WhatsApp/);
-assert(row('before-failure',group).revoked_at);
-assert(!row('uncertain-delete',group).revoked_at);
-assert.equal((await eraseSelection(group,['before-failure'],{everyone:true})).status,409);
-assert.equal(deleteRequests.length,2);
-const removed=await eraseSelection(group,['group-remove'],{everyone:true});
+assert(!row('group-remove',group).revoked_at);
+const removed=await eraseSelection(group,['group-remove']);
 assert.equal(removed.status,200);
-assert.equal((await removed.json()).submitted,1);
-assert.deepEqual(deleteRequests.at(-1),{jid:group,payload:{delete:{remoteJid:group,id:'group-remove',fromMe:true}}});
-assert.equal((await eraseSelection(group,['group-remove'],{everyone:true})).status,409);
+assert.equal((await removed.json()).submitted,0);
+assert.equal((await eraseSelection(group,['group-remove'])).status,409);
 assert(!row('group-remove',group));
 assert(row('group-remove',jid));
 assert.equal(stmtGetChat.get(group).incarnation,owner.incarnation);
-assert.equal(deleteRequests.length,3);
-console.log('PASS checked group deletion, eligibility, stale selections, no duplicate revoke and partial WhatsApp failure');
+assert.deepEqual(deleteRequests,[]);
+console.log('PASS permanent deletion of an eligible group message is archive-only; stale combined requests fail safely');
+
+assert.equal((await revokeMessage(group,'incoming-remove')).status,403);
+assert.equal((await revokeMessage(group,'old-remove')).status,409);
+assert.equal((await revokeMessage(group,'group-remove')).status,404);
+assert.deepEqual(deleteRequests,[]);
+assert.equal((await revokeMessage(group,'group-revoke')).status,200);
+assert.deepEqual(deleteRequests,[{jid:group,payload:{delete:{remoteJid:group,id:'group-revoke',fromMe:true}}}]);
+assert(row('group-revoke',group).revoked_at);
+assert.equal(row('group-revoke',group).text_content,'group-revoke');
+assert.equal((await revokeMessage(group,'group-revoke')).status,409);
+assert.equal(deleteRequests.length,1);
+assert.equal((await revokeMessage(group,'uncertain-delete')).status,502);
+assert(!row('uncertain-delete',group).revoked_at);
+assert.equal(deleteRequests.length,2);
+assert.equal((await eraseSelection(group,['incoming-remove','old-remove'],{everyone:false})).status,200);
+assert.equal(deleteRequests.length,2);
+console.log('PASS separate group revoke keeps the archived message, checks eligibility and handles WhatsApp failure');
 
 const noteOwner=stmtGetChat.get(account),beforeCount=noteOwner.msg_count;
 const replyFile=await fetch(url+'/api/transcript?'+new URLSearchParams({chat_id:account,year_month:row('offline',account).year_month}));
@@ -719,7 +731,7 @@ const postings=db.prepare('SELECT count(*) FROM message_terms WHERE doc=?').pluc
 const selectedKeys=selected.map(id=>db.prepare('SELECT rowid FROM messages WHERE chat_id=? AND msg_id=?').pluck().get(account,id));
 assert(selectedKeys.every(key=>postings.get(key)>0));
 waConnectionStatus.state='connecting';
-assert.equal((await eraseSelection(account,selected,{everyone:true})).status,503);
+assert.equal((await revokeMessage(account,'offline')).status,503);
 const localDelete=await eraseSelection(account,selected);
 assert.equal(localDelete.status,200);
 assert.equal((await localDelete.json()).submitted,0);
@@ -742,23 +754,34 @@ for(const id of repeated)assert.equal((await detailOf(id)).source,null);
 const transcriptAfter=await fetch(url+'/api/transcript?'+new URLSearchParams({chat_id:account,year_month:getISTDateParts(now).yearMonth}));
 assert.equal(transcriptAfter.status,200);
 assert(!(await transcriptAfter.text()).includes('#read new offline'));
-assert.equal(deleteRequests.length,3);
+assert.equal(deleteRequests.length,2);
 assert.deepEqual(privateCalls,[]);
 console.log('PASS archive-only batch while disconnected, replay, history, references, transcript, receipts and search removal');
 const dual=await eraseSelection(jid,['hd']);
 assert.equal(dual.status,200);
 assert.deepEqual((await dual.json()).ids,['base-a','hd']);
 assert(!row('base-a')&&!row('hd')&&row('base-b'));
-assert.equal(deleteRequests.length,3);
+assert.equal(deleteRequests.length,2);
 waConnectionStatus.state='open';
 addText(jid,'another-direct');
-const directRemoval=await eraseSelection(jid,['group-remove','another-direct'],{everyone:true});
+const directIds=['group-remove','another-direct'];
+assert.equal((await eraseSelection(jid,directIds,{everyone:true})).status,400);
+assert(directIds.every(id=>!row(id).revoked_at));
+const directRemoval=await eraseSelection(jid,directIds);
 assert.equal(directRemoval.status,200);
-assert.equal((await directRemoval.json()).submitted,2);
-assert.deepEqual(deleteRequests.slice(3).map(x=>[x.jid,x.payload.delete.id]),[[jid,'group-remove'],[jid,'another-direct']]);
+assert.equal((await directRemoval.json()).submitted,0);
+assert(directIds.every(id=>!row(id)));
+assert.equal(deleteRequests.length,2);
 assert.equal((await readNote(jid)).body,privateMarker+'\nविचार');
 await idle();
-console.log('PASS paired video removal, direct WhatsApp batch and private note preservation');
+console.log('PASS paired video and eligible direct batch delete only from archive, preserving private notes');
+addText(jid,'direct-revoke');
+assert.equal((await revokeMessage(jid,'direct-revoke')).status,200);
+assert.deepEqual(deleteRequests.slice(2),[{jid,payload:{delete:{remoteJid:jid,id:'direct-revoke',fromMe:true}}}]);
+assert(row('direct-revoke').revoked_at);
+assert.equal(row('direct-revoke').text_content,'direct-revoke');
+assert(!erasure.replay(jid,'direct-revoke'));
+console.log('PASS separate direct revoke requests WhatsApp removal exactly once and retains the archived text');
 addText(jid,'no-confirmation');
 let releaseDelete,startedDelete;
 const inFlight=new Promise(resolve=>{startedDelete=resolve;});
@@ -767,16 +790,15 @@ activeSocket.sendMessage=async()=>{
   await new Promise(resolve=>{releaseDelete=resolve;});
   // Simulate a socket that resolves without a message key.
 };
-const unconfirmed=eraseSelection(jid,['no-confirmation'],{everyone:true});
+const unconfirmed=revokeMessage(jid,'no-confirmation');
 await inFlight;
 try{
   assert.equal((await eraseSelection(jid,['no-confirmation'])).status,409);
-  assert.equal((await fetch(url+'/api/message-action',{method:'POST',headers:{'Content-Type':'application/json',
-    'X-Archive-Action':'message'},body:JSON.stringify({chat_id:jid,id:'no-confirmation',action:'revoke'})})).status,409);
+  assert.equal((await revokeMessage(jid,'no-confirmation')).status,409);
 }finally{releaseDelete();}
 const uncertainResponse=await unconfirmed;
 assert.equal(uncertainResponse.status,502);
-assert.equal((await uncertainResponse.json()).submitted,0);
+assert.match((await uncertainResponse.json()).error,/did not confirm/);
 assert(!row('no-confirmation').revoked_at);
 assert(!erasure.replay(jid,'no-confirmation'));
 console.log('PASS concurrent delete and revoke blocked, missing WhatsApp acknowledgement keeps the original');

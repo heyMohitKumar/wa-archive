@@ -4,14 +4,26 @@ Update in place with IST dates and verified facts. Keep the full history in Git.
 
 ## Current position
 
-**30 Dec 2026, 17:01 IST · Space forwarding, Notes hashtags and Inbox controls · verified locally**
+**30 Dec 2026, 17:42 IST · Archive-only permanent deletion · verified locally**
 
-- **Local** · Uncommitted work on `release/permanent-messages` at `c867e0d`. Explicit WhatsApp Forward for 1–50 entries from a single Space, with preview, current recipient and entry checks, and ordered delivery. Personal annotations, hidden tags and completed items stay private. Inbox remains first without a space pin toggle. Other spaces and individual entries retain pin controls.
-- **Notes** · Read-only diagnosis found valid leading tags with no configured destination. Set tags at creation or use **Link #tag to a Space** on the missed Notes message. The selected message is saved once, preserving previous manual saves. No historical sweep, new tables or dependencies.
-- **Checks** · 76 Node, 33 fault and 44 Chrome checks passed in isolation. Reran three Node cases with added eligibility assertions. Used a fake WhatsApp sender, local storage and emulated mobile. Covered stale previews, partial sends, corrupt media, retry, self-chat loop prevention, missed captions, manual saves, Inbox and ordinary pinning. Fixed fresh-database startup ordering and browser test waits for pending copies and app readiness. JS syntax, `bash -n deploy.sh` and `git diff --check` passed.
-- **Staged / live / mirrors** · Nothing staged locally or remotely for this feature. GCP and both kits remain at the permanent-deletion release below. No push, production data change, live send or deployment. Next: review and commit the local changes before a separately authorized release. Leave the live hashtag destination to the user.
+- **Local** · `release/archive-only-delete` based on `ba9bd54`. Removed the WhatsApp checkbox and the combined server path. The archive endpoint rejects legacy `everyone: true` before mutation. The separate eligible WhatsApp revoke keeps the archived message and requires an acknowledgement. No schema, dependency or unit changes.
+- **Checks** · Passed 76 Node tests, 35 fault checks, 45 Chrome checks, 10 updater checks, JS syntax, `bash -n deploy.sh` and `git diff --check`. Used synthetic chats and groups, simulated WhatsApp and emulated mobile. Verified zero WhatsApp calls for archive deletion and separate revocation with archive retention, including failure and concurrency cases.
+- **Staging / live / mirrors** · Verified the GCP identity, previous 62 installed files, both units and both previous 69-file kits. Live at `ba9bd54`; GitHub main at `1edb80b`. Next: verify backup and indexes, rehearse the exact code switch, deploy, check the live app and publish the kits and GitHub main. Keep the unrelated session export outside Git.
 
 ## Last verified release
+
+**30 Dec 2026, 17:19 IST · Space forwarding, Notes hashtags and Inbox controls · released**
+
+- **Local** · `release/spaces-forward` at `ba9bd54acb9bc848a62edb33abf6ed60c016a65f`. Forward 1–50 entries from one Space to an existing WhatsApp chat or group. Personal annotations, hidden routing tags and completed items stay private. Inbox remains first without a space pin toggle. No schema or dependency change.
+- **Notes** · Three recent messages had valid leading tags with no destination. Verified all three offer **Link #tag to a Space**. Leave the destination to the user. **Link and save** saves the selected message once, preserves manual saves and sets up future routing. No history sweep or live hashtag changes.
+- **Checks / staging** · 76 Node, 33 fault, 44 Chrome, 10 updater and four upgrade checks passed in isolation, plus JS syntax, `bash -n deploy.sh` and `git diff --check`. Rehearsed the exact 12-file apply, rollback and reapply. Verified pinned GCP, baseline app, both kits, paired Drive backup, rollback copies and staged plan in `~/wa-forward-ba9bd54-laxqBQ6V/`.
+- **Index repair** · Preflight found 23 stale `message_substrings` postings on eight messages with changed sender names. No missing postings. Rehearsed a rebuild on a copy. After offline backup, rebuilt only this derived index in a transaction. All 29 base tables matched before, during and after. SQLite integrity, foreign keys and all six FTS checks passed on the live snapshots and refreshed Drive backup. Investigate recurrence on sender renames separately.
+- **Live** · Requested stop 17:12:47 IST, writer stopped 17:12:50, WhatsApp open 17:14:30. Verified 62 files and both units. Both services active and enabled, zero automatic restarts, media HTTP 200, private HTTPS only. Preserved 397 chat identities, 26,083 message keys, pins, Spaces, route decisions, deletion markers and outboxes. Read-only checks passed for recipient identity and filtering, four forwardable entries, Inbox, timelines and direct/group original download hashes.
+- **UI / mirrors** · Matched all 23 private HTTPS assets and reran all 44 Chrome checks with those bytes, synthetic data and emulated mobile. No live test sends or receipts. Published 13 reviewed paths. At 17:18:35 IST, GCP `~/kit` and Drive `_System_Project` readback matched 69/69, manifest SHA-256 `bfd41fa49aac49f77dde7c4c007e26ff35920096530ba7eded12575a049ac4a1`. No Git push. Azure untouched.
+- **Recovery** · Private GCP staging directory above retains `app-before/`, `kit-before/`, `backup-before/`, pre-repair `recovery/data.tar` and `before-reindex/standalone.sqlite`, both outbox inventories and post-repair `recovery/standalone.sqlite`. Verified the new latest and dated Drive database copies and paired session. Removed temporary validation extracts. Same-schema rollback to `c867e0d` uses stopped-writer plan `aca94086c1d0f253c2953198afb02d93cc4304dd3a3f23f23bbf56394227a5ac`. Preserve the latest database, session and outboxes.
+- **Follow-up** · Two conflicting moves, six pending transcript uploads and six held originals remain unchanged. Preserve both sides for manual review. No uncertain sends, cleanup, downloads or pending Spaces jobs.
+
+## Earlier releases
 
 **30 Dec 2026, 13:08 IST · Permanent message deletion · released**
 

@@ -3181,7 +3181,7 @@ live.install(app);
 photos.install(app);
 function sending(){return stopping||forwardBusy||outboundClaims.size||outboundRequests;}
 changes.install(app,{
-  busy:sending,check:erasure.messagePlan,
+  busy:sending,
   expand:(chat,ids)=>[...new Set(ids.flatMap(id=>videoIds(chat,id)))],
   remove(chat_id,incarnation,ids){
     const result=erasure.removeMessages(chat_id,incarnation,ids);

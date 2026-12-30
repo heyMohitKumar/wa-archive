@@ -140,7 +140,6 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
    if(!s.isFile()||fs.realpathSync(local)!==local)conflicts();
    return [s.dev,s.ino,s.size,s.ctimeMs].join(':');
  }
- // Validate before any optional WhatsApp request and again in the transaction.
  // Only the selected messages are retired. In particular, leave the chat's
  // incarnation, notes, lifecycle and the rest of its history alone.
  function messagePlan(id,instance,ids){
@@ -169,7 +168,7 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
      if(files.has(p)&&files.get(p).fileId!==fileId)conflicts();
      files.set(p,{p,fileId,stamp:localStamp(p)});
    }
-   // Check empty-month transcript ownership before requesting any revocation.
+   // Check empty-month transcript ownership before removing the selected rows.
    const remains=db.prepare(`SELECT 1 FROM messages WHERE chat_id=? AND year_month=?
      AND msg_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`);
    const transcripts=[];
@@ -458,7 +457,7 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
  function kick(){if(!queued&&!stopping()){queued=true;setImmediate(step);}}
  setInterval(kick,10000).unref();
  if(pending())kick();
- return {remove,removeMessages,messagePlan,cleaning,replay,link,pruneMerge,folder,chatErased:id=>scope.get(hash(id))?.cut>0,
+ return {remove,removeMessages,cleaning,replay,link,pruneMerge,folder,chatErased:id=>scope.get(hash(id))?.cut>0,
    reserved:p=>reserved.has(fold(p)),working:()=>working,pending,recordsPending,
    retry:()=>{db.exec('UPDATE inbox_deletions SET next_try=0');kick();},status:()=>db.prepare('SELECT token,attempts,next_try,problem,json_extract(job,\'$.stage\') stage FROM inbox_deletions').all()};
 }

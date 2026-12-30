@@ -92,10 +92,10 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
       ...Array.from({length:25},(_,n)=>['row-'+n,'Earlier message '+n,3600-n]),
       ['old','Older than fifteen minutes',1000,1],['first','Read https://example.test/ before Friday',70],
       ['file-a','Invoice A',60,0,'saved'],['file-b','Invoice B',59,0,'saved'],['pending','Waiting for media',55,0,'pending'],
-      ['second','Review the two numbers',40],['own','New message',5,1]
+      ['second','Review the two numbers',40],['own-remove','Archive only',10,1],['own','New message',5,1]
     ]);
     const groupID = seed(group,'Groups/Demo',[
-      ['draft','Group note',40],['report','Report',20,0,'pending'],['summary','Summary',10]
+      ['draft','Group note',40],['report','Report',20,0,'pending'],['summary','Summary',10,1]
     ]);
     const make = name=>post({action:'create-space',name});
     const alpha = await make('Alpha'), beta = await make('Beta'), archived = await make('Archived folder');
@@ -148,47 +148,70 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     assert(!(await names()).includes('Edit'));
     await click(action('delete'));
     assert.equal(await text('#archive-action-title'),'Delete for everyone?');
-    assert(!await evaluate(element('#delete-everyone')+'.getClientRects().length'));
-    await click('#archive-action-cancel');
+    assert.match(await text('#archive-action-note'),/archived copy.*retained/);
+    await evaluate(`(()=>{
+      const raw=window.fetch;
+      window.fetch=async(p,o)=>{
+        if(p==='/api/message-action'){
+          window.revokeAttempt=JSON.parse(o.body);
+          return Response.json({ok:true});
+        }
+        if(p==='/api/message-delete'){
+          window.archiveAttempt=JSON.parse(o.body);
+          window.fetch=raw;
+        }
+        return raw(p,o);
+      };
+    })()`);
+    await click('#archive-action-submit');
     await closed();
-    const deleteDialog='#archive-action-dialog',tick='#delete-everyone';
+    const revoke=await evaluate('window.revokeAttempt');
+    assert.deepEqual([revoke.action,revoke.chat_id,revoke.id],['revoke',direct,'old']);
+    assert(db.prepare("SELECT 1 FROM messages WHERE msg_id='old'").get());
+    console.log('PASS Delete for everyone submits only a simulated revoke and preserves the archive');
+    const deleteDialog='#archive-action-dialog';
+    const archiveOnly=async()=>{
+      assert.equal(await text('#archive-action-submit'),'Delete permanently');
+      assert.match(await text('#archive-action-note'),/your archive only/);
+      assert.doesNotMatch(await text(deleteDialog),/Delete for everyone/i);
+      assert(!await evaluate(element(deleteDialog)+`.querySelector('input[type=checkbox]')!==null`));
+    };
     const deletions=()=>actions.filter(p=>p==='/api/message-delete').length;
     await click(dots('own'));
     await click(action('erase'));
     await fits(deleteDialog);
     assert.equal(await evaluate('document.activeElement.id'),'archive-action-cancel');
-    assert(!await evaluate(element(tick)+'.checked || '+element(tick)+'.disabled'));
-    await click(tick);
-    await capture('delete-everyone');
+    await archiveOnly();
+    await capture('archive-only');
     await click('#archive-action-cancel');
     await closed();
     assert.equal(deletions(),0);
-    await click(dots('own'));
+    await click(dots('own-remove'));
     await click(action('erase'));
-    assert(!await evaluate(element(tick)+'.checked'));
-    await click(tick);
+    await archiveOnly();
     await click('#archive-action-submit');
-    await wait(element('#archive-action-note')+".innerText.includes('disconnected')");
-    await click('#archive-action-cancel');
     await closed();
+    await wait('!'+element(dots('own-remove')));
+    assert.deepEqual(await evaluate('window.archiveAttempt'),{chat_id:direct,incarnation:directID,confirm:direct,ids:['own-remove']});
+    assert(!db.prepare("SELECT 1 FROM messages WHERE msg_id='own-remove'").get());
     await visible(dots('own'));
     assert.equal(deletions(),1);
     await click(dots('expired'));
     assert(!(await names()).includes('Delete for everyone'));
     await click(action('erase'));
-    assert(await evaluate(element(tick)+'.disabled'));
+    await archiveOnly();
     await click('#archive-action-cancel');
     await closed();
     await click(dots('row-24'));
     await click(action('erase'));
-    assert(await evaluate(element(tick)+'.disabled'));
+    await archiveOnly();
     await click('#archive-action-submit');
     await closed();
     await wait('!'+element(dots('row-24')));
     assert.equal(deletions(),2);
     assert(!db.prepare("SELECT 1 FROM messages WHERE msg_id='row-24'").get());
     assert.equal(db.prepare('SELECT incarnation FROM chats WHERE chat_id=?').pluck().get(direct),directID);
-    console.log('PASS chat deletion, checkbox reset, offline WhatsApp failure, ineligible messages and preserved chat');
+    console.log('PASS eligible and incoming chat messages delete only from the archive, with cancellation and preserved chat');
     await mouse(await point('#msg-second .msg-text'),'right');
     await visible(menu);
     await fits(menu);
@@ -426,12 +449,12 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await tap('#delete-selected');
     await fits(deleteDialog);
     assert.match(await text('#archive-action-title'),/2 messages/);
-    assert(!await evaluate(element(tick)+'.checked || '+element(tick)+'.disabled'));
+    await archiveOnly();
     await tap('#archive-action-cancel');
     await closed();
     await tap('#msg-row-23 .forward-check');
     await tap('#delete-selected');
-    assert(await evaluate(element(tick)+'.disabled'));
+    await archiveOnly();
     await capture('phone-delete');
     await tap('#archive-action-submit');
     await closed();
@@ -564,6 +587,12 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await visible(entry(groupRef)+' .space-view');
     await click(entry(groupRef)+' .space-view');
     await visible(dots('summary'));
+    await click(dots('summary'));
+    assert((await names()).includes('Delete for everyone'));
+    await click(action('delete'));
+    assert.equal(await text('#archive-action-title'),'Delete for everyone?');
+    await click('#archive-action-cancel');
+    await closed();
     await click(dots('summary'));
     await click(action('select'));
     await click('#msg-report .forward-check');
@@ -713,7 +742,7 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await click('#msg-summary .forward-check');
     await click('#delete-selected');
     assert.match(await text('#archive-action-title'),/Discussion/);
-    assert(await evaluate(element(tick)+'.disabled'));
+    await archiveOnly();
     await click('#archive-action-submit');
     await closed();
     await wait('!'+element(dots('report'))+' && !'+element(dots('summary')));

@@ -2222,16 +2222,9 @@ mark.hl {
 #archive-action-value {display:block;margin-top:5px;}
 #archive-action-title {overflow-wrap:anywhere;}
 #archive-action-form [hidden] {display:none;}
-#archive-action-form:has(#delete-everyone-option:not([hidden])) #archive-action-note {
+#archive-action-form:has(#archive-action-label[hidden]) #archive-action-note {
   max-height:none;padding:0;border:0;font-size:14px;line-height:1.5;color:var(--text-secondary);
 }
-#delete-everyone-option:not([hidden]) {
-  display:flex;align-items:flex-start;gap:10px;padding:13px 0;border-top:1px solid var(--border);
-  font-size:14px;font-weight:600;color:var(--text-primary);cursor:pointer;
-}
-#delete-everyone {accent-color:var(--accent);width:18px;height:18px;margin:1px 0 0;flex:none;}
-#delete-everyone-hint {display:block;color:var(--text-secondary);font-size:13px;line-height:1.4;font-weight:400;margin-top:3px;}
-#delete-everyone-option:has(:disabled) {color:var(--text-secondary);cursor:default;}
 #archive-action-submit.destructive {background:#be3434;}
 #archive-action-submit.destructive:hover {background:#a82d2d;}
 #archive-action-form .drawer-actions button {min-height:40px;}
