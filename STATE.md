@@ -4,13 +4,16 @@ Update in place with IST dates and verified facts. Keep the full history in Git.
 
 ## Current position
 
-**30 Dec 2026, 17:42 IST · Archive-only permanent deletion · verified locally**
+**30 Dec 2026, 17:53 IST · Archive-only permanent deletion · released**
 
-- **Local** · `release/archive-only-delete` based on `ba9bd54`. Removed the WhatsApp checkbox and the combined server path. The archive endpoint rejects legacy `everyone: true` before mutation. The separate eligible WhatsApp revoke keeps the archived message and requires an acknowledgement. No schema, dependency or unit changes.
-- **Checks** · Passed 76 Node tests, 35 fault checks, 45 Chrome checks, 10 updater checks, JS syntax, `bash -n deploy.sh` and `git diff --check`. Used synthetic chats and groups, simulated WhatsApp and emulated mobile. Verified zero WhatsApp calls for archive deletion and separate revocation with archive retention, including failure and concurrency cases.
-- **Staging / live / mirrors** · Verified the GCP identity, previous 62 installed files, both units and both previous 69-file kits. Live at `ba9bd54`; GitHub main at `1edb80b`. Next: verify backup and indexes, rehearse the exact code switch, deploy, check the live app and publish the kits and GitHub main. Keep the unrelated session export outside Git.
+- **Source** · `release/archive-only-delete`, release commit `7abc8a982a83183a1cb7d6ae676373986311e6ef`. Removed the WhatsApp checkbox and combined server path. Archive deletion rejects legacy `everyone: true` before changing anything. The separate eligible WhatsApp action retains the archive copy and checks for acknowledgement. No schema, dependency or unit changes.
+- **Checks** · Passed 76 Node, 35 fault, 45 Chrome, 10 updater and four upgrade checks, JS syntax, `bash -n deploy.sh` and `git diff --check`. Sample chats and groups verified zero WhatsApp requests for archive deletion and one simulated revoke per eligible action. Covered offline, stale, duplicate, unconfirmed and concurrent requests. Mobile was emulated.
+- **Staging / recovery** · Verified pinned GCP, the previous installation and kits, Drive database and paired session, and all six indexes on snapshots. Rehearsed the eight-file apply, rollback and reapply. Private GCP `~/wa-archive-only-KHOBDvSi/` retains `app-before/`, `kit-before/`, `backup-before/` and offline `recovery/` with `data.tar`, `standalone.sqlite` and both outbox inventories. Removed temporary validation copies. Stopped-writer rollback to `ba9bd54` uses `d8d05db34094b5f0490b982bca53472a3d17c0946be6c8053d1843b0ab5b87b8`. Keep current data, session and outboxes.
+- **Live** · Writer stopped 17:46:20 IST, WhatsApp open 17:47:55. Verified 62 files and both units. Both services active and enabled with zero automatic restarts, loopback media HTTP 200, private HTTPS only. Preserved 397 chat identities, 26,112 message keys, pins, Spaces, deletion markers and outbox bytes. SQLite, foreign keys, six indexes, Inbox guards, timelines and direct/group download hashes passed. All 23 HTTPS assets matched. Repeated 45 Chrome checks on those assets in isolation. No live test deletions, sends or receipts.
+- **Mirrors** · GitHub `main` fast-forwarded from `1edb80b` through `7abc8a9` and verified. Published nine reviewed paths. At 17:52:34 IST GCP `~/kit` and Drive `_System_Project` readback matched 69/69, manifest SHA-256 `024a2f9078d5846dd07cce8d63b47e4fa92c77b2867ae44e977f70ef9c15f827`. Azure untouched.
+- **Follow-up** · Two conflicting moves, six pending transcript uploads and six held originals remain unchanged. Preserve both sides for manual review. No uncertain sends, cleanup, downloads or pending Spaces jobs. Continue checking the substring index on snapshots after sender renames.
 
-## Last verified release
+## Earlier releases
 
 **30 Dec 2026, 17:19 IST · Space forwarding, Notes hashtags and Inbox controls · released**
 
@@ -22,8 +25,6 @@ Update in place with IST dates and verified facts. Keep the full history in Git.
 - **UI / mirrors** · Matched all 23 private HTTPS assets and reran all 44 Chrome checks with those bytes, synthetic data and emulated mobile. No live test sends or receipts. Published 13 reviewed paths. At 17:18:35 IST, GCP `~/kit` and Drive `_System_Project` readback matched 69/69, manifest SHA-256 `bfd41fa49aac49f77dde7c4c007e26ff35920096530ba7eded12575a049ac4a1`. No Git push. Azure untouched.
 - **Recovery** · Private GCP staging directory above retains `app-before/`, `kit-before/`, `backup-before/`, pre-repair `recovery/data.tar` and `before-reindex/standalone.sqlite`, both outbox inventories and post-repair `recovery/standalone.sqlite`. Verified the new latest and dated Drive database copies and paired session. Removed temporary validation extracts. Same-schema rollback to `c867e0d` uses stopped-writer plan `aca94086c1d0f253c2953198afb02d93cc4304dd3a3f23f23bbf56394227a5ac`. Preserve the latest database, session and outboxes.
 - **Follow-up** · Two conflicting moves, six pending transcript uploads and six held originals remain unchanged. Preserve both sides for manual review. No uncertain sends, cleanup, downloads or pending Spaces jobs.
-
-## Earlier releases
 
 **30 Dec 2026, 13:08 IST · Permanent message deletion · released**
 
