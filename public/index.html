@@ -67,6 +67,14 @@
           <h2>Spaces</h2>
           <button id="space-new" class="btn-secondary">+ New space</button>
         </header>
+        <div class="search-box" id="space-list-search">
+          <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+          </svg>
+          <input type="search" id="space-list-query" placeholder="Search spaces and entries"
+            aria-label="Search spaces and entries" aria-controls="space-list" maxlength="1024" autocomplete="off" spellcheck="false">
+          <button type="button" id="space-list-clear" class="clear-input-btn" aria-label="Clear Spaces search" hidden>✕</button>
+        </div>
         <div class="space-filters">
           <button class="chip active" id="space-all" aria-pressed="true">All</button>
           <button class="chip" id="space-archived" aria-pressed="false">Archived</button>

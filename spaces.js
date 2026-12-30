@@ -512,19 +512,45 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
     res.json(submit(token,req.body));
   }));
   app.get('/api/spaces',handle((req,res) => {
-    const {archived='0',before} = req.query;
+    const {archived='0',before,q=''} = req.query;
     check(archived === '0' || archived === '1');
+    const term = string(q,1024,true).trim();
+    check(term.split(/\s+/).length<=32,400,'Use up to 32 words.');
     const anchor = before === undefined ? null : space(before);
     if (anchor) check(anchor.archived === Number(archived));
-    const rows = db.prepare(`SELECT s.*,
+    const params = {archived:Number(archived),term};
+    let hits = '', where = '', match = '', seek = '';
+    if (term) {
+      // Group matching entries by their owning Space. Reuse the same reference
+      // visibility and indexed text checks as the search inside a Space.
+      const filter = spaceFilter(term,'All',params);
+      const name = 'instr(lower(s.name),lower(@term))';
+      const tag = 'instr(lower(s.hashtag),lower(@term))';
+      hits = `hits AS MATERIALIZED (SELECT DISTINCT e.space_id FROM space_entries e WHERE 1 ${filter}),`;
+      where = ` AND (${name} OR ${tag} OR s.id IN hits)`;
+      match = `CASE WHEN ${name} THEN 'name' WHEN ${tag} THEN 'hashtag' ELSE 'entry' END AS matched,`;
+    }
+    if (anchor && anchor.id!=='inbox') {
+      Object.assign(params,{pin:anchor.pinned,activity:anchor.activity,id:anchor.id});
+      seek = ' AND (pinned,activity,id)<(@pin,@activity,@id)';
+    }
+    // Seek in spaces_list before adding Inbox. Sorting the entire list by
+    // an expression on every refresh would defeat the paging index.
+    const rows = db.prepare(`WITH ${hits} eligible AS NOT MATERIALIZED (
+        SELECT s.* FROM spaces s WHERE archived=@archived ${where}
+      ), page AS (
+        SELECT * FROM eligible WHERE id!='inbox' ${seek}
+        ORDER BY pinned DESC,activity DESC,id DESC LIMIT 101
+      )
+      SELECT s.*, ${match}
       (SELECT substr(CASE WHEN kind='checklist' THEN coalesce(nullif(text,''),'Checklist')
         WHEN kind IN ('snapshot','reference','attachment') THEN coalesce(nullif(text,''),'Saved entry') ELSE text END,1,100)
         FROM space_entries WHERE space_id=s.id ORDER BY created_at DESC,id DESC LIMIT 1) AS preview
-      FROM spaces s WHERE archived=?
-      ${anchor ? 'AND (pinned,activity,id)<(?,?,?)' : ''}
-      ORDER BY pinned DESC,activity DESC,id DESC LIMIT 100`)
-      .all(Number(archived),...(anchor ? [anchor.pinned,anchor.activity,anchor.id] : []));
-    res.json({spaces:rows});
+      FROM (SELECT * FROM eligible WHERE id='inbox' UNION ALL SELECT * FROM page) s
+      ORDER BY s.id='inbox' DESC,pinned DESC,activity DESC,id DESC`).all(params);
+    // Later pages keep the fixed row separate from the cursor results.
+    const inbox = anchor && rows[0]?.id==='inbox' ? rows.shift() : undefined;
+    res.json({spaces:rows.slice(0,100),more:rows.length>100,inbox});
   }));
   app.get('/api/spaces/destinations',handle((req,res)=>{
     const {archived='0',exclude='',q='',offset='0'} = req.query;

@@ -4,6 +4,8 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
   const app = $('app'), dialog = $('space-dialog'), list = $('space-list');
   const timeline = $('space-history'), input = $('space-input'), thread = $('space-thread');
   const query = $('space-query'), day = $('space-day');
+  const listQuery = $('space-list-query'), listClear = $('space-list-clear');
+  let listController, listTimer;
   const date = new Intl.DateTimeFormat('en-IN',{dateStyle:'medium',timeZone:'Asia/Kolkata'});
   const time = new Intl.DateTimeFormat('en-IN',{timeStyle:'short',timeZone:'Asia/Kolkata'});
   let active = false, selected = '', archived = false, space, count, reply;
@@ -84,6 +86,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     refreshTimer = setTimeout(()=>{ if (!busy || uploading) refresh(); },80);
   }
   function sourcesChanged(ids) {
+    if (active && listQuery.value.trim()) scheduleList();
     if (selected && (query.value || category !== 'all' || ids.some(id=>origins.has(id)))) changed();
   }
   function remember(push=false) {
@@ -109,8 +112,15 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
       ? null : timeline.scrollTop});
     if (positions.size > 8) positions.delete(positions.keys().next().value);
   }
-  function select(id, push=false, result) {
-    if (push && selected === id && !result) return;
+  function select(id, push=false, result, search='') {
+    if (push && selected === id && !result) {
+      if (search) {
+        resetFilters();
+        showEntrySearch(search);
+        refresh(true);
+      }
+      return;
+    }
     stashPosition();
     clearSelection();
     visibleEntries.clear();
@@ -123,12 +133,13 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     expanded.clear();
     resetFilters();
     const position = positions.get(id);
-    if (result) {
+    if (search) showEntrySearch(search);
+    else if (result) {
       cursor={around:result.id};
       matchId=result.id;
       fromSearch=result.query;
     } else if (position) cursor=position.cursor;
-    restoreTop=result ? null : position?.top;
+    restoreTop=result || search ? null : position?.top;
     rendered = focusItem = null;
     dialog.close();
     input.value = '';
@@ -176,6 +187,9 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     selection++;
     controller?.abort();
     clearTimeout(refreshTimer);
+    clearTimeout(listTimer);
+    listController?.abort();
+    resetListSearch();
     dialog.close();
     if (history.state?.waSpace) history.replaceState(null,'');
     timeline.replaceChildren();
@@ -186,22 +200,72 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
   function showList(showArchived) {
     archived = showArchived;
     listPages = [];
+    list.scrollTop = 0;
     select('');
   }
-  function renderList(rows) {
+  function resetListSearch() {
+    listQuery.value = '';
+    listClear.hidden = true;
+    listPages = [];
+    list.scrollTop = 0;
+  }
+  function renderList({spaces:rows,more,inbox},term) {
     pressed($('space-all'),!archived);
     pressed($('space-archived'),archived);
-    const children = rows.map(s=>{
-      const node = button('',()=>select(s.id,true),'space-row');
-      node.append(...identity(s,s.preview || 'No entries yet'));
+    function row(s) {
+      const entries = s.matched==='entry';
+      const node = button('',()=>select(s.id,true,null,entries ? term : ''),'space-row');
+      if (s.id==='inbox') node.classList.add('space-inbox');
+      const subtitle = entries ? 'View matching entries' :
+        s.matched==='hashtag' ? s.hashtag : s.preview || 'No entries yet';
+      node.append(...identity(s,subtitle));
+      if (s.matched==='name' || s.matched==='hashtag') {
+        const label = node.querySelector(s.matched==='name'?'strong':'small');
+        label.replaceChildren();
+        mark(label,s.matched==='name'?s.name:s.hashtag,term);
+      }
       if (s.pinned) node.append(el('small','space-pin','Pinned'));
       if (s.id === selected) node.setAttribute('aria-current','true');
       return node;
-    });
-    if (!rows.length) children.push(el('p','space-hint',archived ? 'No archived spaces' : 'No spaces on this page'));
-    if (listPages.length) children.unshift(button('Previous spaces',()=>{listPages.pop(); refresh();}));
-    if (rows.length === 100) children.push(button('More spaces',()=>{listPages.push(rows.at(-1).id); refresh();}));
+    }
+    const children = rows.map(row);
+    if (!rows.length) children.push(el('p','space-hint',term ? 'No matching spaces or entries' :
+      archived ? 'No archived spaces' : 'No spaces on this page'));
+    if (listPages.length) children.unshift(button('Previous spaces',()=>{listPages.pop(); refreshList(true);}));
+    if (inbox) children.unshift(row(inbox));
+    if (more) children.push(button('More spaces',()=>{listPages.push(rows.at(-1).id); refreshList(true);}));
     list.replaceChildren(...children);
+  }
+
+  // Sidebar typing must never cancel a timeline read or reset its composer.
+  function scheduleList() {
+    clearTimeout(listTimer);
+    listController?.abort();
+    listTimer = setTimeout(()=>refreshList(),160);
+  }
+  async function refreshList(top=false) {
+    clearTimeout(listTimer);
+    listController?.abort();
+    listController = new AbortController();
+    const {signal} = listController;
+    const term = listQuery.value.trim();
+    const params = new URLSearchParams({archived:archived?'1':'0'});
+    if (term) params.set('q',term);
+    if (listPages.length) params.set('before',listPages.at(-1));
+    try {
+      const index = await api('?'+params,{signal});
+      if (signal.aborted || !active) return;
+      renderList(index,term);
+      if (top) list.scrollTop = 0;
+    } catch (err) {
+      if (signal.aborted || !active) return;
+      if (listPages.length && [400,404].includes(err.status)) {
+        listPages = [];
+        return refreshList(true);
+      }
+      list.replaceChildren(el('p','space-hint',err.status===400 ? err.message : 'Could not load spaces.'),
+        button('Retry',()=>refreshList()));
+    }
   }
 
   // Abort superseded reads and never apply an old response to a different conversation.
@@ -212,17 +276,12 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     controller?.abort();
     controller = new AbortController();
     const options = {signal:controller.signal};
-    const params = new URLSearchParams({archived:archived?'1':'0'});
-    if (listPages.length) params.set('before',listPages.at(-1));
+    refreshList();
+    if (!selected) return;
     const filters = new URLSearchParams({category,q:query.value.trim(),day:day.value,...cursor});
     try {
-      const [index,page] = await Promise.all([
-        api('?'+params,options),
-        selected && api('/'+encodeURIComponent(selected)+'/entries?'+filters,options)
-      ]);
+      const page = await api('/'+encodeURIComponent(selected)+'/entries?'+filters,options);
       if (!active || version !== request) return;
-      renderList(index.spaces);
-      if (!page) return;
       const changedSpace = space?.version !== page.space.version;
       space = page.space;
       count = page.count;
@@ -247,8 +306,8 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
         toast('This entry was removed or moved.');
         return filter();
       }
-      if ([400,404].includes(err.status) && (listPages.length || cursor.before || cursor.after)) {
-        listPages = []; cursor = {}; restoreTop = null; return refresh(true);
+      if ([400,404].includes(err.status) && (cursor.before || cursor.after)) {
+        cursor = {}; restoreTop = null; return refresh(true);
       }
       if (err.status === 404 && selected) { select(''); toast('Space unavailable'); }
       else error('Could not refresh spaces. Reconnect and try again.');
@@ -672,7 +731,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
       if (s?.id !== 'inbox') data.name = name.value;
       if (s) save({action:'update-space',space_id:s.id,version:s.version,hashtag:tag.value,...data},()=>dialog.close());
       else save({action:'create-space',...data},id=>{
-        dialog.close(); archived = false; listPages = []; select(id,true);
+        dialog.close(); archived = false; resetListSearch(); select(id,true);
       });
     });
     name.required = true;
@@ -870,9 +929,13 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     rows.querySelector('input').focus();
   }
 
-  function find() {
+  function showEntrySearch(term) {
+    query.value = term;
     $('space-search').hidden = false;
     $('space-find').setAttribute('aria-expanded','true');
+  }
+  function find() {
+    showEntrySearch(query.value);
     query.focus();
   }
   function closeSearch() {
@@ -882,6 +945,18 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     filter();
   }
   $('space-new').onclick = ()=>editSpace();
+  listQuery.oninput = ()=>{
+    listClear.hidden = !listQuery.value;
+    listPages = [];
+    list.scrollTop = 0;
+    if (listQuery.value.trim()) scheduleList();
+    else refreshList();
+  };
+  listClear.onclick = ()=>{
+    resetListSearch();
+    refreshList();
+    listQuery.focus();
+  };
   $('space-all').onclick = ()=>showList(false);
   $('space-archived').onclick = ()=>showList(true);
   $('space-name').onclick = $('space-info').onclick = info;
@@ -911,8 +986,15 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
   day.onchange = ()=>filter();
   for (const chip of $('space-categories').children) chip.onclick = ()=>filter(chip.dataset.category);
   function key(event) {
-    if (dialog.open || event.isComposing || event.defaultPrevented || !selected) return;
+    if (dialog.open || event.isComposing || event.defaultPrevented) return;
+    if (event.target===listQuery && event.key==='Escape') {
+      event.preventDefault();
+      if (listQuery.value) listClear.click();
+      else listQuery.blur();
+      return;
+    }
     if (event.key === 'Escape') {
+      if (!selected) return;
       event.preventDefault();
       if (!$('entry-selection').hidden) clearSelection();
       else if (!$('space-search').hidden) closeSearch();
@@ -921,14 +1003,15 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     } else if (((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') ||
       (event.key === '/' && !event.target.matches('input,textarea'))) {
       event.preventDefault();
-      find();
+      if (selected && event.target!==listQuery) find();
+      else listQuery.focus();
     }
   }
   window.addEventListener('pageshow',changed);
   document.addEventListener('visibilitychange',()=>{if (!document.hidden) changed();});
   function open(id) {
     positions.delete(id);
-    listPages = [];
+    resetListSearch();
     if (id === selected) {
       resetFilters();
       refresh(true);

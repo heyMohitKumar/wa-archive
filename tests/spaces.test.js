@@ -459,6 +459,45 @@ function seed(db,dir,group=true) {
   return {body,remote,erase,expire};
 }
 const readEntry = async (app,id)=>(await app.get('/entries/'+id)).entry;
+test('Spaces sidebar filters names, hashtags and matching entries across pages with Inbox first',async t=>{
+  const dir=await fixture(t),app=await start(dir),db=new Database(filename(dir));
+  try {
+    const {get,post}=app;
+    const make=name=>post({action:'create-space',name});
+    const travel=await make('Travel plans'),old=await make('Archived plans');
+    await post({action:'update-space',space_id:old,version:1,archived:true});
+    await post({action:'update-space',space_id:travel,version:1,pinned:true,hashtag:'#summer'});
+    const rows=async q=>(await get('?q='+encodeURIComponent(q))).spaces.map(s=>[s.id,s.matched]);
+    assert.deepEqual(await rows(' PLans '),[[travel,'name']]);
+    assert.deepEqual(await rows('#SuM'),[[travel,'hashtag']]);
+    assert.deepEqual((await get('?archived=1&q=plans')).spaces.map(s=>s.id),[old]);
+    const {body}=seed(db,dir,false);
+    db.prepare("UPDATE messages SET text_content='Unrelated WhatsApp content'").run();
+    assert.deepEqual(await rows('unrelated'),[]);
+    await post({...body,space_id:travel});
+    assert.deepEqual(await rows('unrelated'),[[travel,'entry']]);
+    db.exec('DELETE FROM messages');
+    assert.deepEqual(await rows('unrelated'),[]);
+    await post({action:'create-entry',space_id:'inbox',text:'Weekend itinerary'});
+    for (let i=0;i<2;i++) await post({action:'create-entry',space_id:travel,text:'Weekend itinerary'});
+    assert.deepEqual(await rows('itin week'),[['inbox','entry'],[travel,'entry']]);
+    const add=db.prepare('INSERT INTO spaces(id,name,created_at,activity) VALUES(?,?,1,1)');
+    db.transaction(()=>{for(let n=0;n<105;n++) add.run('id'+n,'Folder '+n);})();
+    const first=await get(), second=await get('?before='+first.spaces.at(-1).id);
+    assert.deepEqual(first.spaces.slice(0,2).map(s=>s.id),['inbox',travel]);
+    assert.equal(second.inbox.id,'inbox');
+    assert(first.more && !second.more);
+    assert.equal(new Set([...first.spaces,...second.spaces].map(s=>s.id)).size,107);
+    const a=await get('?q=folder'),b=await get('?q=folder&before='+a.spaces.at(-1).id);
+    assert(a.more && !b.more && !b.inbox);
+    assert.equal(a.spaces.length,100);
+    assert.equal(b.spaces.length,5);
+    assert.deepEqual(await rows(b.spaces.at(-1).name),[[b.spaces.at(-1).id,'name']]);
+    for (const q of ['a '.repeat(33),'z'.repeat(1025),'\0'])
+      assert.equal((await fetch(app.url+'/api/spaces?q='+encodeURIComponent(q))).status,400);
+  } finally { db.close(); await app.stop(); }
+});
+
 test('K: picker order, pinned and recent exclusions, archive, search and hashtag collisions',async t=>{
   const dir = await fixture(t);
   const app = await start(dir);
@@ -770,6 +809,10 @@ test('J: long originals, hidden completed items, Hindi, links, references, snaps
     assert.equal((await here({category:'links'})).length,3);
     assert.equal((await here({q:suffix})).length,2);
     assert.equal((await here({q:'आवश्यक'})).length,1);
+    for (const q of ['आवश्यक',suffix,'annotation']) {
+      const matches=await app.get('?q='+encodeURIComponent(q));
+      assert.deepEqual(matches.spaces.map(s=>[s.id,s.matched]),[['inbox','entry']]);
+    }
     const scope={chat_id:body.chat_id,incarnation:body.incarnation};
     for (const route of ['messages','chat-matches','recent-media']) {
       const res=await fetch(app.url+'/api/'+route+'?'+new URLSearchParams({...scope,q:suffix}));
