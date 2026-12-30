@@ -15,6 +15,7 @@ import {mkdtemp, rm, mkdir, copyFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {migrateSpaces, validateSpaces} from '../spaces.js';
+import {validateUnifiedIndex} from '../search-index.js';
 import {noteRouter,normalizeTag,routedText} from '../space-routing.js';
 
 const beforeRouting = `DROP TABLE space_routes; DROP INDEX spaces_recent;
@@ -834,7 +835,11 @@ test('J: long originals, hidden completed items, Hindi, links, references, snaps
   } finally { db.close(); await app.stop(); }
 });
 
-for (const removal of ['expire','delete']) {
+function deleteMessages(app,{chat_id,incarnation,msg_id},ids=[msg_id]){
+  return fetch(app.url+'/api/message-delete',{method:'POST',headers:{'Content-Type':'application/json',
+    'X-Archive-Action':'message-delete'},body:JSON.stringify({chat_id,incarnation,ids,confirm:chat_id,everyone:false})});
+}
+for (const removal of ['expire','delete','message deletion']) {
   test('B/E: three intentional group saves share one PDF through source '+removal+' and last-owner cleanup',async t=>{
     const dir = await fixture(t), app = await start(dir), db = new Database(filename(dir));
     try {
@@ -863,6 +868,31 @@ for (const removal of ['expire','delete']) {
       const pins=async()=>(await find(app,{pins:1,category:'Documents'})).rows;
       assert.deepEqual((await pins()).map(r=>r.result_type),['space','message']);
       if (removal === 'expire') assert.equal((await expire()).messages,1);
+      else if(removal==='message deletion'){
+        // Local rclone targets have no Drive IDs. Include the last transcript,
+        // a local outbox copy and an unrelated file under the same folder.
+        db.exec('UPDATE messages SET drive_file_id=NULL');
+        const local=remote.replace(path.join(dir,'drive'),path.join(dir,'media_outbox'));
+        fs.mkdirSync(path.dirname(local),{recursive:true});
+        fs.copyFileSync(remote,local);
+        const transcript='Groups/Fixture/Transcripts/WhatsApp Chat - Fixture-2026-08.md';
+        const read=()=>fetch(app.url+'/api/transcript?'+new URLSearchParams({chat_id,year_month:'2026-08'}));
+        assert.match(await (await read()).text(),/Original caption/);
+        const md=path.join(dir,'transcripts',transcript),copy=path.join(dir,'drive',transcript);
+        fs.mkdirSync(path.dirname(copy),{recursive:true});
+        fs.copyFileSync(md,copy);
+        fs.writeFileSync(remote+'.keep','unrelated');
+        assert.equal((await deleteMessages(app,body)).status,200);
+        assert.equal((await read()).status,404);
+        assert.deepEqual(db.prepare('SELECT incarnation,msg_count,saved_media_count,last_message_ts,last_message_preview FROM chats').get(),
+          {incarnation,msg_count:0,saved_media_count:0,last_message_ts:0,last_message_preview:''});
+        await until(()=>!db.prepare('SELECT 1 FROM inbox_deletions').get(),'message cleanup');
+        for(const file of [md,copy,remote,local])assert(!fs.existsSync(file));
+        assert.equal(fs.readFileSync(remote+'.keep','utf8'),'unrelated');
+        db.exec(`INSERT INTO message_substrings(message_substrings,rank) VALUES('integrity-check',1);
+          INSERT INTO messages_fts(messages_fts,rank) VALUES('integrity-check',1)`);
+        validateUnifiedIndex(db);
+      }
       else await erase(app);
       await until(()=>!fs.existsSync(remote),'actual source removal');
       assert.deepEqual((await pins()).map(r=>r.id),[c]);
@@ -990,6 +1020,9 @@ test('C: capture hold, restart, interrupted upload, verified retry and identity-
     assert.deepEqual(await savedFiles(),[],'a pending capture is not a saved file');
     assert.equal((await fetch(fileUrl(app,id))).status,404);
     await erase(app,409);
+    const blocked=await deleteMessages(app,body);
+    assert.equal(blocked.status,409);
+    assert.match((await blocked.json()).error,/Space copy pending/);
     const deferred = await expire();
     assert.equal(deferred.held,1); assert.equal(deferred.messages,0);
     assert.ok(fs.existsSync(remote));

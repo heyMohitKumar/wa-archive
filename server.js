@@ -967,6 +967,7 @@ async function applyChatUpgradeInternal(sock, chatId, fallbackPushName = null, c
   if (!folderChanged && !nameChanged && !phoneChanged) return false;
 
   const oldFolderRel = existing.folder_rel_path;
+  if((folderChanged||nameChanged)&&erasure.cleaning(chatId))return false;
   // A user rename publishes the display name first. File and transcript
   // labels still belong to the old folder until this serialized move.
   const rename=pendingRename.get(chatId);
@@ -1102,7 +1103,7 @@ async function mergeLidChatIntoPnChatInternal(sock, rawLidJid, rawPnJid,localDon
   erasure.link(lidJid,pnJid);
   // Continue archiving on the PN while the older generation drains. Never
   // move an in-progress job to a different owner by changing its chat ID.
-  if(stmtGetChat.get(lidJid)&&(storage.has(lidJid)||storage.has(pnJid)||!driveView||
+  if(stmtGetChat.get(lidJid)&&(storage.has(lidJid)||storage.has(pnJid)||erasure.cleaning(lidJid)||erasure.cleaning(pnJid)||!driveView||
       [stmtGetChat.get(lidJid),stmtGetChat.get(pnJid)].some(c=>c&&driveView.treeUnsafe(c.folder_rel_path)))){
     deferredMerges.add(JSON.stringify([lidJid,pnJid]));
     localDone();return false;
@@ -1138,7 +1139,7 @@ async function mergeLidChatIntoPnChatInternal(sock, rawLidJid, rawPnJid,localDon
   const computed = computeFolderDetails(sock, pnJid, fallbackName, pnChat?.phone_number);
   if(erasure.pruneMerge(lidJid,pnJid,computed.folderRelPath)){
     lidChat=stmtGetChat.get(lidJid);pnChat=stmtGetChat.get(pnJid);
-    if(!lidChat.msg_count&&!pnChat?.msg_count){erasure.remove(lidJid,lidChat.display_name,lidChat.incarnation);return false;}
+    if(!lidChat.msg_count&&!pnChat?.msg_count&&erasure.chatErased(pnJid)){erasure.remove(lidJid,lidChat.display_name,lidChat.incarnation);return false;}
   }
 
   const oldFolders = [lidChat.folder_rel_path, pnChat?.folder_rel_path].filter(
@@ -3176,7 +3177,32 @@ app.use('/api/chat-note',(err,req,res,next)=>{
 });
 app.use(express.static(path.join(__dirname, "public")));
 live.install(app);
-photos.install(app);changes.install(app);
+photos.install(app);
+function sending(){return stopping||forwardBusy||outboundClaims.size||outboundRequests;}
+changes.install(app,{
+  busy:sending,check:erasure.messagePlan,
+  expand:(chat,ids)=>[...new Set(ids.flatMap(id=>videoIds(chat,id)))],
+  remove(chat_id,incarnation,ids){
+    const result=erasure.removeMessages(chat_id,incarnation,ids);
+    const removed=new Set(ids);
+    for(const id of ids){
+      dropPhoto(photoKey(chat_id,id));
+      inbox.touch(chat_id,id,true,false,true);
+    }
+    const selected=job=>removed.has(job.targetMsgId)&&canon(job.chatId)===chat_id;
+    for(const job of activeMedia)if(selected(job))job.cancel.abort();
+    for(let i=mediaDownloadQueue.length-1;i>=0;i--)if(selected(mediaDownloadQueue[i])){
+      inFlightMediaKeys.delete(mediaDownloadQueue[i].queueKey);
+      mediaDownloadQueue.splice(i,1);
+    }
+    for(const [stream,chats] of activeExports)if(chats.has(chat_id))stream.destroy();
+    chatIndexDirty=true;
+    scheduleQuickTranscriptFlush();
+    const event={type:'messages_deleted',chat_id,incarnation,ids,...result};
+    emitSSE(event);
+    return event;
+  }
+});
 inbox.install(app);
 privateChats.install(app);
 const spaceDetail=installSpaces(app,db,emitSSE,spaceSource,spaceFiles,openSpaceFile,MEDIA_TMP_DIR);
@@ -3259,7 +3285,7 @@ app.post('/api/chat-lifecycle',async(req,res)=>{
     }
     // No await between confirmation and the durable local commit. An
     // unrelated upload, inventory or folder rename cannot hold this request.
-    if(forwardBusy||outboundClaims.size||outboundRequests)throw Error('A send or forward is in progress. Wait for it to finish.');
+    if(sending()||changes.busy())throw Error('A send or message change is in progress. Wait for it to finish.');
     const result=erasure.remove(current(),confirm,incarnation);
     res.status(202).json({...result,stats:inbox.stats()});
   }catch(e){
@@ -3403,6 +3429,23 @@ const timelineColumns = `
     END
   END AS photo_ratio`;
 const annotateVideoPairs=videoPairLookup(db);
+// A dual-upload bubble can straddle a page boundary. Require the same
+// verified association for both pinning and permanent deletion.
+function videoIds(chat_id,msg_id){
+  const row=db.prepare("SELECT timestamp FROM messages WHERE chat_id=? AND msg_id=? AND media_category='Videos'")
+    .get(chat_id,msg_id);
+  if(!row)return [msg_id];
+  const parent=annotateVideoPairs([{chat_id,msg_id,media_category:'Videos'}])[0].video_pair?.parent;
+  if(parent)return [parent,msg_id];
+  const candidates=db.prepare(`SELECT chat_id,msg_id,media_category FROM messages
+    WHERE chat_id=? AND timestamp BETWEEN ? AND ? AND media_category='Videos' LIMIT 65`)
+    .all(chat_id,row.timestamp,row.timestamp+60);
+  if(candidates.length<65){
+    const matches=annotateVideoPairs(candidates).filter(r=>r.video_pair?.parent===msg_id);
+    if(matches.length===1)return [msg_id,matches[0].msg_id];
+  }
+  return [msg_id];
+}
 function decorateMessages(chatId, rows) {
   const decorated = annotateVideoPairs(live.decorate(chatId, rows));
   if (!decorated.length) return decorated;
@@ -3432,22 +3475,7 @@ app.post('/api/message-pin',(req,res)=>{
   if (stmtGetChat.get(chat_id)?.incarnation!==incarnation) return res.status(409).json({error:'Chat changed. Reopen it to update pins.'});
   // A dual-upload video is one bubble. Verify its relationship before saving
   // both rows so Pinned keeps both playback and download choices.
-  if (hd===undefined) {
-    // A search filter or a page boundary can split the two physical rows.
-    const row=db.prepare("SELECT timestamp FROM messages WHERE chat_id=? AND msg_id=? AND media_category='Videos'")
-      .get(chat_id,msg_id);
-    if (row) {
-      const candidates=db.prepare(`SELECT chat_id,msg_id,media_category FROM messages
-        WHERE chat_id=? AND timestamp BETWEEN ? AND ? AND media_category='Videos' LIMIT 65`)
-        .all(chat_id,row.timestamp,row.timestamp+60);
-      const parent=annotateVideoPairs([{chat_id,msg_id,media_category:'Videos'}])[0].video_pair?.parent;
-      if (parent) {hd=msg_id;msg_id=parent;}
-      else if (candidates.length<65) {
-        const matches=annotateVideoPairs(candidates).filter(r=>r.video_pair?.parent===msg_id);
-        if (matches.length===1) hd=matches[0].msg_id;
-      }
-    }
-  }
+  if (hd===undefined) [msg_id,hd]=videoIds(chat_id,msg_id);
   if (hd!==undefined) {
     if (typeof hd!=='string'||!hd||hd.length>180) return res.sendStatus(400);
     const pair=annotateVideoPairs([{chat_id,msg_id:hd,media_category:'Videos'}])[0].video_pair;
@@ -3567,6 +3595,7 @@ app.post('/api/visible-metadata',(req,res)=>{
 // network I/O. Keep the old path valid until the storage worker can move it.
 const saveArchiveName=db.transaction((c,name)=>{
   const id=c.chat_id,queued=pendingRename.get(id);
+  if(erasure.cleaning(id))throw Object.assign(Error('Wait for message cleanup before renaming.'),{status:409});
   if(queued&&queued.name!==name)
     throw Object.assign(Error('The previous name is still syncing to Drive. Try again once it finishes.'),{status:409});
   if(!queued&&c.display_name===name&&archivedName.get(id)?.name===name)return false;
@@ -4345,6 +4374,8 @@ app.get("/api/transcript", (req, res) => {
       return res.status(404).send('Transcript not found for this month');
 
     flushDirtyTranscriptsToDisk(activeSocket);
+    if(db.prepare("SELECT 1 FROM archive_work WHERE kind='dirty' AND k=?").get(`${chat_id}|||${year_month}`))
+      return res.status(503).send('Transcript update pending');
     const fileName = `WhatsApp Chat - ${sanitizePathSegment(chatMeta.display_name, 50)}-${year_month}.md`;
     const localPath = path.join(TRANSCRIPTS_DIR, ...chatMeta.folder_rel_path.split("/"), "Transcripts", fileName);
 
@@ -5036,7 +5067,7 @@ async function handleShutdown(signal) {
   for(const r of sseClients)r.end();
   for(const m of activeMedia)m.cancel.abort();
   const deadline=Date.now()+25000;
-  while(Date.now()<deadline&&(outboundRequests||outboundClaims.size||forwardBusy||activeDownloads||dbBackupRunning))
+  while(Date.now()<deadline&&(outboundRequests||outboundClaims.size||forwardBusy||changes.busy()||activeDownloads||dbBackupRunning))
     await new Promise(r=>setTimeout(r,100));
   await Promise.race([reconcileChain,new Promise(r=>setTimeout(r,Math.max(0,deadline-Date.now())))]);
   console.log(`\nReceived ${signal}. Flushing dirty transcripts & closing SQLite...`);

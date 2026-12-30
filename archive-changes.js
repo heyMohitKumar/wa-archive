@@ -34,13 +34,72 @@ export function messageChanges({db,canonical,notify,dirty,sock,originalKey,readT
     apply(chat,key.id,kind,Math.floor(t<1e11?t*1000:t),text,key.participant||null);
   }
   const active=new Set();
-  function install(app){app.post('/api/message-action',async(req,res)=>{
+  const eligible=(r,limit)=>{
+    const age=Date.now()/1000-r.timestamp;
+    return r.from_me && !r.revoked_at && age>=-5 && age<limit;
+  };
+  function install(app,deletion){
+    if(deletion)app.post('/api/message-delete',async(req,res)=>{
+      if(!req.is('application/json')||req.get('X-Archive-Action')!=='message-delete')return res.sendStatus(403);
+      const {chat_id:chat,incarnation,confirm,ids,everyone}=req.body||{};
+      const valid=s=>typeof s==='string'&&s.length>0&&s.length<=180;
+      if(!valid(chat)||!valid(incarnation)||confirm!==chat||typeof everyone!=='boolean'||
+        !Array.isArray(ids)||!ids.length||ids.length>50||!ids.every(valid)||new Set(ids).size!==ids.length)
+        return res.status(400).json({error:'Confirm 1–50 messages from one conversation.'});
+      const locks=[];
+      let submitted=0,attempted=false;
+      try{
+        const current=()=>{
+          if(canonical(chat)!==chat||deletion.busy())throw Error('Conversation changed or busy. Check it before deleting.');
+        };
+        current();
+        const targets=deletion.expand(chat,ids);
+        for(const id of targets){
+          const key=JSON.stringify([chat,id]);
+          if(active.has(key))throw Error('A message change is already in progress.');
+          active.add(key);locks.push(key);
+        }
+        if(everyone){
+          deletion.check(chat,incarnation,targets);
+          const s=sock();
+          const check=id=>{
+            const r=row.get(chat,id);
+            if(!r||!eligible(r,DELETE_SECONDS))
+              throw Error('Delete for everyone requires your own messages sent within 60 hours that have not been revoked.');
+            const key=originalKey(r);
+            if(canonical(key.remoteJid)!==chat||key.id!==id||key.fromMe!==true)
+              throw Error('Could not verify the WhatsApp message. Reopen the conversation.');
+            return key;
+          };
+          // Reject an ineligible batch before sending anything. Never queue or
+          // automatically repeat an uncertain WhatsApp operation.
+          targets.forEach(check);
+          if(!s)return res.status(503).json({error:'WhatsApp is disconnected. The archive is unchanged.'});
+          for(const id of targets){
+            current();
+            if(s!==sock())throw Error('WhatsApp disconnected.');
+            const key=check(id);
+            attempted=true;
+            const sent=await s.sendMessage(key.remoteJid,{delete:key});
+            if(!sent?.key?.id)throw Error('Missing WhatsApp confirmation.');
+            submitted++;
+            apply(chat,id,'revoke',Date.now(),null,null);
+          }
+          current();
+        }
+        const result=deletion.remove(chat,incarnation,targets);
+        return res.json({...result,submitted});
+      }catch(e){
+        if(attempted)return res.status(502).json({submitted,error:`Archive deletion not confirmed. ${submitted} WhatsApp ${submitted===1?'request':'requests'} submitted. Check WhatsApp and refresh before trying again.`});
+        return res.status(409).json({error:e.code||e instanceof SyntaxError?'Could not verify the selection. Refresh and try again.':e.message});
+      }finally{for(const key of locks)active.delete(key);}
+    });
+    app.post('/api/message-action',async(req,res)=>{
     if(!req.is('application/json')||req.get('X-Archive-Action')!=='message')return res.sendStatus(403);
     const {chat_id,id,action,text}=req.body||{};if(typeof chat_id!=='string'||typeof id!=='string'||!['edit','revoke'].includes(action))return res.sendStatus(400);
     const chat=canonical(chat_id),r=row.get(chat,id);if(!r)return res.sendStatus(404);
     if(!r.from_me)return res.status(403).json({error:'You can only change messages you sent.'});
-    const age=Date.now()/1000-r.timestamp;
-    if(r.revoked_at||age< -5||age>=(action==='edit'?EDIT_SECONDS:DELETE_SECONDS))return res.status(409).json({error:'This message can no longer be changed.'});
+    if(!eligible(r,action==='edit'?EDIT_SECONDS:DELETE_SECONDS))return res.status(409).json({error:'This message can no longer be changed.'});
     if(action==='edit'&&(!['conversation','extendedTextMessage'].includes(r.msg_type)||typeof text!=='string'||!text.trim()||text.length>16000))return res.status(400).json({error:'Choose a text message and enter 1–16,000 characters.'});
     const s=sock();if(!s)return res.status(503).json({error:'WhatsApp is disconnected.'});
     const lock=JSON.stringify([chat,id]);if(active.has(lock))return res.sendStatus(409);active.add(lock);
@@ -48,5 +107,5 @@ export function messageChanges({db,canonical,notify,dirty,sock,originalKey,readT
       apply(canonical(chat),id,action,at,action==='edit'?text.trim():null,null);res.json({ok:true});
     }catch{return res.status(502).json({error:'WhatsApp did not confirm the request. Check the conversation before retrying.'});}finally{active.delete(lock);}
   });}
-  return {event,flush,merge,install};
+  return {event,flush,merge,install,busy:()=>active.size>0};
 }

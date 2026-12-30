@@ -26,7 +26,8 @@
 #item-actions .divider::before {
   content:"";position:absolute;inset:-5px 10px auto;height:1px;background:var(--border);
 }
-#item-actions [data-action="delete"],#item-actions [data-action="delete"] svg,#entry-delete {color:var(--danger);}
+#item-actions :is([data-action="delete"],[data-action="erase"]),
+#item-actions :is([data-action="delete"],[data-action="erase"]) svg,#entry-delete,#delete-selected {color:var(--danger);}
 #item-actions [data-action="save"] svg,#item-actions [data-action="move"] svg {color:var(--accent);}
 #item-actions.sheet {
   width:100%;border-radius:19px 19px 0 0;border-width:1px 0 0;

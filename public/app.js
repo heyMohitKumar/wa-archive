@@ -74,7 +74,8 @@
     navigate('spaces');
     spacesUI.open(id);
   }});
-  const liveUI = window.archiveConversation({state,isMobile,actions,toast:showToast,onCanonical:adoptChat,onReceiptUpdate:refreshOpenMessageInfo});
+  const liveUI = window.archiveConversation({state,isMobile,actions,toast:showToast,onCanonical:adoptChat,
+    onDelete:rows=>archiveUI.removeMessages(rows),onReceiptUpdate:refreshOpenMessageInfo});
   const spacesUI = window.archiveSpaces({isMobile,actions,highlightMatches,backToResults,toast:showToast,copy:copyToClipboard,
     openOriginal:async (origin,current)=>{
       const chat=await byId(origin.chat_id);
@@ -96,7 +97,7 @@
       const item=state.lightboxItems[state.lightboxIndex];
       if (item?.space && !entries.some(e=>e.source?.file?.url===item.downloadUrl)) closeLightbox();
     }});
-  const archiveUI=window.archiveTools({state,toast:showToast,loadChats,loadDetails:loadChatDetails,renamedContact,deleted,reloadMessages:()=>loadMessages({isLiveRefresh:true})});
+  const archiveUI=window.archiveTools({state,toast:showToast,loadChats,loadDetails:loadChatDetails,renamedContact,deleted,messagesDeleted,reloadMessages:()=>loadMessages({isLiveRefresh:true})});
 
   const alerts=window.archiveDesktopAlerts({view:()=>chatStageEl.getClientRects().length&&!(isMobile()&&state.inspectorOpen)&&!document.querySelector('dialog[open],.modal-overlay:not(.hidden)')?state.activeChat?.chat_id:null,
     open:async target=>{const r=await fetch('/api/notification-chat?'+new URLSearchParams(target));if(!r.ok){showToast('That notification is no longer available.');return;}const c=await r.json();
@@ -1397,7 +1398,8 @@
       ['info','Message info',()=>openMessageInfo(id),true],
       own && age<900 && ['conversation','extendedTextMessage'].includes(m.msg_type) &&
         ['edit','Edit',()=>archiveUI.open('edit',id)],
-      own && age<216000 && ['delete','Delete for everyone',()=>archiveUI.open('revoke',id),true]
+      own && age<216000 && ['delete','Delete for everyone',()=>archiveUI.open('revoke',id),true],
+      ['erase','Delete permanently',()=>archiveUI.removeMessages([m]),!(own && age<216000)]
     ];
     return options.filter(Boolean).map(([icon,label,run,divider])=>[icon,label,()=>{
       if (chat.incarnation===state.activeChat?.incarnation && chat.chat_id===state.activeChat?.chat_id) run();
@@ -1455,7 +1457,7 @@
 
       chunks.push(`
         <div class="msg-row ${isOut ? "out" : "in"}" ${messageAttrs(m)} data-dbl-reply="${escapeHtml(m.msg_id)}" data-dbl-sender="${escapeHtml(replySender)}" data-dbl-snippet="${escapeHtml(replySnippet.slice(0, 100))}">
-          ${(liveUI.savable(m) || liveUI.forwardable(m))? `<input type="checkbox" class="forward-check" data-pick-id="${escapeHtml(m.msg_id)}" aria-label="Select message">`:''}
+          <input type="checkbox" class="forward-check" data-pick-id="${escapeHtml(m.msg_id)}" aria-label="Select message">
           <div class="msg-bubble ${isHighlighted ? "highlighted" : ""}">
             ${senderHtml}
             ${quoteHtml}
@@ -4042,6 +4044,17 @@
       Object.assign(m,fresh);
       return changed;
     }
+    // A reconnect can miss a delete event, including in an older history
+    // window. A reused SQLite rowid alone does not identify the message.
+    const retained=m=>{
+      if(!requested.has(m._rowid))return true;
+      const r=rows.get(m._rowid);
+      return r&&r.chat_id===m.chat_id&&r.msg_id===m.msg_id;
+    };
+    const missing=state.messages.filter(m=>!retained(m));
+    if(missing.length&&state.activeChat){
+      messagesDeleted({...state.activeChat,ids:missing.map(m=>m.msg_id)});
+    }
     let attachmentChanged=false;
     for(const m of state.messages) {
       const old=m.sender_name;
@@ -4065,13 +4078,6 @@
       renderMessages();
       messagesViewportEl.scrollTop=top;
     }
-    // A reconnect can miss a delete event. Reuse the metadata response to
-    // drop stale rows, including a rowid since reused for a different message.
-    const retained=m=>{
-      if(!requested.has(m._rowid))return true;
-      const r=rows.get(m._rowid);
-      return r&&r.chat_id===m.chat_id&&r.msg_id===m.msg_id;
-    };
     if(state.searchResults&&!state.searchLoading) {
       state.searchResults=state.searchResults.filter(retained);
       state.searchResults.forEach(update);
@@ -4112,13 +4118,52 @@
   // SSE and the HTTP acknowledgement can arrive in either order. A late
   // duplicate must never close a newly started conversation or erase a draft.
   const deletionEvents=new Set();
-  function deleted({chat_id:id,incarnation,token,stats},response=false){
+  function alreadyDeleted(token,id){
     const key=token+':'+id;
-    if(token&&deletionEvents.has(key))return;
+    if(token&&deletionEvents.has(key))return true;
     if(token){
       deletionEvents.add(key);
       if(deletionEvents.size>64)deletionEvents.delete(deletionEvents.values().next().value);
     }
+    return false;
+  }
+  function messagesDeleted({chat_id:id,incarnation,ids,token},response=false){
+    if(alreadyDeleted(token,id))return;
+    const active=state.activeChat?.chat_id===id;
+    if(active&&state.activeChat.incarnation!==incarnation)return;
+    const removed=new Set(ids),keep=m=>m.chat_id!==id||!removed.has(m.msg_id);
+    const paths=new Set([...state.messages,...state.vaultItems,...(state.searchResults||[])]
+      .filter(m=>!keep(m)).map(m=>m.media_rel_path).filter(Boolean));
+    eraseVersion++;
+    recentPages.delete(id);
+    clearOriginals(id);
+    if(state.lightboxItems.some(item=>paths.has(item.path))){closeLightbox();state.lightboxItems=[];}
+    if(active){
+      const loading=timelineRequests>0;
+      timelineVersion++;stopPageCheck();
+      state.messages=state.messages.filter(keep);
+      if(removed.has(state.highlightedMsgId))state.highlightedMsgId=null;
+      if(removed.has(state.activeMessageInfoId))$('message-info-dialog').close();
+      if(removed.has(state.replyTarget?.msg_id))drafts.verify();
+      liveUI.removed(id,removed);
+      transcriptVersion++;
+      $('transcript-modal').classList.add('hidden');
+      $('transcript-modal-content').textContent='';
+      $('chat-calendar').close();
+      renderMessages();
+      if(matchRun)beginMatches();
+      else if(loading||!state.messages.length&&(state.hasOlder||state.hasNewer))loadMessages({isLiveRefresh:true});
+      loadChatDetails(id);
+    }
+    if(state.searchResults){state.searchResults=state.searchResults.filter(keep);search.render();}
+    search.changed();
+    spacesUI.sourcesChanged([id]);
+    state.vaultItems=state.vaultItems.filter(keep);
+    if(state.primaryMode==='vault')renderVault();
+    if(response){loadChats();loadStatus().then(renderListTotals);}
+  }
+  function deleted({chat_id:id,incarnation,token,stats},response=false){
+    if(alreadyDeleted(token,id))return;
     drafts.forget({incarnation,chat_id:id});
     const current=state.activeChat?.chat_id===id?state.activeChat:state.chats.find(c=>c.chat_id===id);
     if(incarnation&&current&&current.incarnation!==incarnation)return;
@@ -4148,6 +4193,7 @@
       try {
         const payload = JSON.parse(e.data);
         if(payload.type==='archive_identity'){drafts.refresh();return;}
+        if(payload.type==='messages_deleted'){messagesDeleted(payload);return;}
         if(payload.type==='chat_note'){notes.changed(payload);return;}
         if(['spaces_changed','archive_renamed','chat_merged','chat_deleted'].includes(payload.type)) {
           spacesUI.changed();

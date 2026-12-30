@@ -1,6 +1,6 @@
 // All read/typing traffic originates in a focused, visible conversation. A separate
 // short server lease prevents a suspended or disconnected browser from acting later.
-window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceiptUpdate=()=>{},actions}) {
+window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceiptUpdate=()=>{},actions,onDelete}) {
   const $=id=>document.getElementById(id), panel=$('chat-stage'), viewport=$('messages-viewport'),
     list=$('messages-list'), tools=$('conversation-tools'), picker=$('forward-dialog');
   const typing=$('wa-typing-opt'), reads=$('wa-read-opt'), online=$('wa-online-opt');
@@ -226,6 +226,7 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   function selectionItem(m) {
     const label=(m.document_name||m.text_content||m.file_name||m.media_category||'Message').slice(0,180);
     return {label,forward:!!forwardable(m),save:!!savable(m),timestamp:m.timestamp,row:m._rowid,
+      msg_id:m.msg_id,from_me:m.from_me,revoked_at:m.revoked_at,
       hasMedia:!!(m.media_category && m.media_status==='saved' && m.media_rel_path),relPath:m.media_rel_path||''};
   }
   function saveMessages(message) {
@@ -251,6 +252,7 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
     for (const m of state.messages) if (selected.has(m.msg_id)) selected.set(m.msg_id,selectionItem(m));
     $('forward-selected').disabled=!selected.size||busy||[...selected.values()].some(m=>!m.forward);
     $('save-selected').disabled=!selected.size||busy||[...selected.values()].some(m=>!m.save);
+    $('delete-selected').disabled=!selected.size||busy;
     const dlBtn=$('download-selected');
     if(dlBtn){
       const mediaItems=selectedMediaItems();
@@ -262,7 +264,7 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   }
   function clearSelection(){selected.clear();selectionChat='';syncSelection();}
   function pick(id){const m=state.messages.find(x=>x.msg_id===id && x.chat_id===selectionChat);
-    if((!forwardable(m)&&!savable(m))||busy)return;
+    if(!m||busy)return;
     if(selected.has(id))selected.delete(id);
     else if(selected.size<50)selected.set(id,selectionItem(m));
     else toast('Select up to 50 items per action.');
@@ -276,6 +278,15 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   }
   $('select-messages').onclick=()=>beginSelection();$('clear-selection').onclick=clearSelection;
   $('save-selected').onclick=()=>saveMessages();
+  $('delete-selected').onclick=()=>{
+    if(!busy&&selected.size&&selectionChat===state.activeChat?.chat_id)onDelete([...selected.values()]);
+  };
+  function removed(id,ids){
+    if(source?.chat===id&&!busy&&source.ids.some(mid=>ids.has(mid))){picker.close();source=null;queryVersion++;}
+    if(selectionChat!==id)return;
+    for(const mid of ids)selected.delete(mid);
+    if(!selected.size)clearSelection();else syncSelection();
+  }
   $('forward-selected').onclick=()=>{if(selected.size)openPicker(selectionChat,[...selected.keys()]);};
   if($('download-selected'))$('download-selected').onclick=()=>{
     const mediaItems=selectedMediaItems();
@@ -367,5 +378,5 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   }}
   function remap(old,id){if(selectionChat===old)selectionChat=id;if(source?.chat===old)source.chat=id;if(typingChat===old)typingChat=id;if(chat===old)chat=id;hotPresence.delete(old);refresh(true);}
   function forget(id){hotPresence.delete(id);if(source?.chat===id||$('forward-to').value===id){picker.close();source=null;queryVersion++;}if(selectionChat===id)clearSelection();if(chat===id){refresh(false,true);hotPresence.delete(id);}}
-  return {tick,receive,forward,forwardable,savable,saveMessages,beginSelection,syncSelection,clearSelection,refresh,paintPresence,scheduleReads,reconcileRow,remap,forget,disconnect(){seq++;token='';chat='';ready=false;people=[];hotPresence.clear();paintPresence();}};
+  return {tick,receive,forward,forwardable,savable,saveMessages,beginSelection,syncSelection,clearSelection,removed,refresh,paintPresence,scheduleReads,reconcileRow,remap,forget,disconnect(){seq++;token='';chat='';ready=false;people=[];hotPresence.clear();paintPresence();}};
 };

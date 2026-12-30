@@ -57,6 +57,37 @@ export function recordBatch(db,job,limit){
   })();
 }
 
+// A message-only fence has no date cutoff. Preserve any older whole-chat
+// cutoff and folder generation, including across linked PN/LID addresses.
+export function eraseMessages(db,chat,aliases,ids){
+  const mark=db.prepare('INSERT OR IGNORE INTO erased_scopes VALUES(?,0,?)');
+  const key=db.prepare('INSERT OR IGNORE INTO erased_keys VALUES(?,?)');
+  const digests=ids.map(hash);
+  for(const alias of aliases){
+    const scope=hash(alias);
+    mark.run(scope,scope);
+    for(const digest of digests)key.run(scope,digest);
+  }
+  db.pragma('secure_delete=ON');
+  db.exec("INSERT INTO messages_fts(messages_fts,rank) VALUES('secure-delete',1)");
+  const selected=JSON.stringify(ids);
+  // One FTS scan per selection: its message and chat columns are unindexed.
+  db.prepare(`DELETE FROM messages_fts WHERE chat_id=? AND msg_id IN (SELECT value FROM json_each(?))`).run(chat,selected);
+  // A receipt or edit may have arrived on the linked address before the
+  // original. messagePlan has ruled out another archived row on that address.
+  for(const table of ['wa_delivery','pending_mutations']){
+    const clear=db.prepare(`DELETE FROM ${table} WHERE chat=? AND id IN (SELECT value FROM json_each(?))`);
+    for(const alias of aliases)clear.run(alias,selected);
+  }
+  const removed=db.prepare(`DELETE FROM messages WHERE chat_id=? AND msg_id IN (SELECT value FROM json_each(?))`).run(chat,selected);
+  if(removed.changes!==ids.length)throw Error('Selection changed. Reopen the conversation.');
+  const last=db.prepare(`SELECT timestamp,text_content,media_category,msg_type,revoked_at,revoke_label
+    FROM messages WHERE chat_id=? ORDER BY timestamp DESC,rowid DESC LIMIT 1`).get(chat);
+  const preview=last?.revoked_at ? `[${last.revoke_label||'Deleted'}]` :
+    last?.text_content || (last ? `[${last.media_category||last.msg_type||'Message'}]` : '');
+  db.prepare('UPDATE chats SET last_message_ts=?,last_message_preview=? WHERE chat_id=?').run(last?.timestamp||0,preview,chat);
+}
+
 // Store replay markers before removing any message keys from the live archive.
 export function eraseRecords(db,job){initFences(db);const has=t=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t);
   db.pragma('secure_delete=ON');if(has('messages_fts'))db.exec("INSERT INTO messages_fts(messages_fts,rank) VALUES('secure-delete',1)");

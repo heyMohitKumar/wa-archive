@@ -37,6 +37,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     info:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 11v5m0-9v.5',
     edit:'M4 16 16 4a3 3 0 0 1 4 4L8 20l-5 1Zm10-10 4 4',
     delete:'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7',
+    erase:'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15m-9 4 6 7m0-7-6 7',
     move:'M21 10V7H11L9 4H3v15h8m2-4h9m-4-4 4 4-4 4',
     copy:'M4 16V4h10v3M8 9h5l2 2h6v10H8Zm4 7h5m-2.5-2.5v5',
     link:'m9 15 6-6M8 10l-3 3a4 4 0 0 0 6 6l3-3m-4-8 3-3a4 4 0 1 1 6 6l-3 3'

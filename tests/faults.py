@@ -655,8 +655,145 @@ const repeated=[await manualSave(),await manualSave()];
 assert.equal(new Set([...repeated,routed('offline')[0].id]).size,3);
 for(const id of repeated)assert.equal((await detailOf(id)).source.text,'#read new offline');
 assert.deepEqual(privateCalls,[]);
-activeSocket.end();
 console.log('PASS G self-chat identity, aliases, Hindi, multiple tags, caption bytes, archive, edits, offline delivery, replay, history and manual repeats');
+// Message deletion uses the real HTTP and archive paths with a fake sender.
+const eraseSelection=(chat_id,ids,extra={},header='message-delete')=>fetch(url+'/api/message-delete',{
+  method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':header},
+  body:JSON.stringify({chat_id,incarnation:stmtGetChat.get(chat_id).incarnation,ids,confirm:chat_id,everyone:false,...extra})});
+const deleteRequests=[];
+activeSocket.sendMessage=async(jid,payload)=>{
+  deleteRequests.push({jid,payload});
+  if(payload.delete.id==='uncertain-delete')throw Error('Unconfirmed');
+  return {key:payload.delete};
+};
+waConnectionStatus.state='open';
+const addText=(chat,id,from_me=1,time=now,body=id)=>{
+  const c=stmtGetChat.get(chat);
+  const key={remoteJid:chat,fromMe:!!from_me,id};
+  archiveInsert({msg_id:id,chat_id:chat,year_month:getISTDateParts(time).yearMonth,sender_jid:from_me?account:jid,
+    sender_name:'Fixture',from_me,timestamp:time,msg_type:'conversation',text_content:body,media_category:null,
+    media_status:null,reply_to_id:null,reply_to_preview:null,media_rel_path:null,file_name:null,mime_type:null,
+    raw_message:JSON.stringify({conversation:body})},c.display_name,key);
+};
+addText(group,'group-remove');
+addText(group,'incoming-remove',0);
+addText(group,'old-remove',1,now-216010);
+addText(group,'uncertain-delete');
+addText(group,'before-failure');
+addText(jid,'group-remove');
+const owner=stmtGetChat.get(group);
+assert.equal((await eraseSelection(group,['group-remove'],{},'message')).status,403);
+for(const [change,status] of [[{ids:[]},400],[{ids:Array.from({length:51},(_,i)=>String(i))},400],
+    [{ids:['group-remove','group-remove']},400],[{everyone:1},400],[{confirm:jid},400],[{incarnation:'stale'},409],
+    [{ids:['group-remove','missing']},409],[{ids:['group-remove','incoming-remove']},409],[{ids:['old-remove']},409]]){
+  assert.equal((await eraseSelection(group,['group-remove'],{everyone:true,...change})).status,status);
+}
+assert.deepEqual(deleteRequests,[]);
+assert(row('group-remove',group));
+const failedDelete=await eraseSelection(group,['before-failure','uncertain-delete'],{everyone:true});
+assert.equal(failedDelete.status,502);
+assert.match((await failedDelete.json()).error,/1 WhatsApp/);
+assert(row('before-failure',group).revoked_at);
+assert(!row('uncertain-delete',group).revoked_at);
+assert.equal((await eraseSelection(group,['before-failure'],{everyone:true})).status,409);
+assert.equal(deleteRequests.length,2);
+const removed=await eraseSelection(group,['group-remove'],{everyone:true});
+assert.equal(removed.status,200);
+assert.equal((await removed.json()).submitted,1);
+assert.deepEqual(deleteRequests.at(-1),{jid:group,payload:{delete:{remoteJid:group,id:'group-remove',fromMe:true}}});
+assert.equal((await eraseSelection(group,['group-remove'],{everyone:true})).status,409);
+assert(!row('group-remove',group));
+assert(row('group-remove',jid));
+assert.equal(stmtGetChat.get(group).incarnation,owner.incarnation);
+assert.equal(deleteRequests.length,3);
+console.log('PASS checked group deletion, eligibility, stale selections, no duplicate revoke and partial WhatsApp failure');
+
+const noteOwner=stmtGetChat.get(account),beforeCount=noteOwner.msg_count;
+const replyFile=await fetch(url+'/api/transcript?'+new URLSearchParams({chat_id:account,year_month:row('offline',account).year_month}));
+assert((await replyFile.text()).includes('#read new offline'));
+const selected=['offline','own-commit'];
+// This fixture also exercises repeated sender and file renames. Inspect the
+// selected postings themselves, independent of old terms on unrelated rows.
+db.exec('CREATE VIRTUAL TABLE temp.message_terms USING fts5vocab(main,message_substrings,instance)');
+const postings=db.prepare('SELECT count(*) FROM message_terms WHERE doc=?').pluck();
+const selectedKeys=selected.map(id=>db.prepare('SELECT rowid FROM messages WHERE chat_id=? AND msg_id=?').pluck().get(account,id));
+assert(selectedKeys.every(key=>postings.get(key)>0));
+waConnectionStatus.state='connecting';
+assert.equal((await eraseSelection(account,selected,{everyone:true})).status,503);
+const localDelete=await eraseSelection(account,selected);
+assert.equal(localDelete.status,200);
+assert.equal((await localDelete.json()).submitted,0);
+assert(selectedKeys.every(key=>postings.get(key)===0));
+assert.equal(stmtGetChat.get(account).msg_count,beforeCount-2);
+assert.equal(stmtGetChat.get(account).incarnation,noteOwner.incarnation);
+assert.equal(erasure.folder(account,noteOwner.folder_rel_path),noteOwner.folder_rel_path);
+assert(!erasure.replay(account,'other-history',now-1000,true));
+for(const id of selected){
+  assert(erasure.replay(account,id,now,true));
+  await processIncomingMessage(activeSocket,notesEvent(id,'#read new offline'),true);
+  changes.event({remoteJid:account,id},'edit',now+10,{conversation:'edited'});
+  live.record({remoteJid:account,id,fromMe:true},4);
+  assert(!row(id,account));
+  for(const table of ['pending_mutations','wa_delivery'])
+    assert(!db.prepare(`SELECT 1 FROM ${table} WHERE chat=? AND id=?`).get(account,id));
+  assert(!db.prepare('SELECT 1 FROM messages_fts WHERE chat_id=? AND msg_id=?').get(account,id));
+}
+for(const id of repeated)assert.equal((await detailOf(id)).source,null);
+const transcriptAfter=await fetch(url+'/api/transcript?'+new URLSearchParams({chat_id:account,year_month:getISTDateParts(now).yearMonth}));
+assert.equal(transcriptAfter.status,200);
+assert(!(await transcriptAfter.text()).includes('#read new offline'));
+assert.equal(deleteRequests.length,3);
+assert.deepEqual(privateCalls,[]);
+console.log('PASS archive-only batch while disconnected, replay, history, references, transcript, receipts and search removal');
+const dual=await eraseSelection(jid,['hd']);
+assert.equal(dual.status,200);
+assert.deepEqual((await dual.json()).ids,['base-a','hd']);
+assert(!row('base-a')&&!row('hd')&&row('base-b'));
+assert.equal(deleteRequests.length,3);
+waConnectionStatus.state='open';
+addText(jid,'another-direct');
+const directRemoval=await eraseSelection(jid,['group-remove','another-direct'],{everyone:true});
+assert.equal(directRemoval.status,200);
+assert.equal((await directRemoval.json()).submitted,2);
+assert.deepEqual(deleteRequests.slice(3).map(x=>[x.jid,x.payload.delete.id]),[[jid,'group-remove'],[jid,'another-direct']]);
+assert.equal((await readNote(jid)).body,privateMarker+'\nविचार');
+await idle();
+console.log('PASS paired video removal, direct WhatsApp batch and private note preservation');
+addText(jid,'no-confirmation');
+let releaseDelete,startedDelete;
+const inFlight=new Promise(resolve=>{startedDelete=resolve;});
+activeSocket.sendMessage=async()=>{
+  startedDelete();
+  await new Promise(resolve=>{releaseDelete=resolve;});
+  // Simulate a socket that resolves without a message key.
+};
+const unconfirmed=eraseSelection(jid,['no-confirmation'],{everyone:true});
+await inFlight;
+try{
+  assert.equal((await eraseSelection(jid,['no-confirmation'])).status,409);
+  assert.equal((await fetch(url+'/api/message-action',{method:'POST',headers:{'Content-Type':'application/json',
+    'X-Archive-Action':'message'},body:JSON.stringify({chat_id:jid,id:'no-confirmation',action:'revoke'})})).status,409);
+}finally{releaseDelete();}
+const uncertainResponse=await unconfirmed;
+assert.equal(uncertainResponse.status,502);
+assert.equal((await uncertainResponse.json()).submitted,0);
+assert(!row('no-confirmation').revoked_at);
+assert(!erasure.replay(jid,'no-confirmation'));
+console.log('PASS concurrent delete and revoke blocked, missing WhatsApp acknowledgement keeps the original');
+// A transcript read can rewrite the local month while an earlier copy is
+// being verified. Drain the retained upload and check the actual remote bytes.
+await idle();
+await triggerTranscriptCopy(activeSocket);
+await idle();
+assert(health('transcripts').ok);
+const notePath=path.join(noteOwner.folder_rel_path,'Transcripts',
+  `WhatsApp Chat - ${sanitizePathSegment(noteOwner.display_name,50)}-${getISTDateParts(now).yearMonth}.md`);
+const uploadedMonth=fs.readFileSync(path.join(RCLONE_REMOTE,notePath),'utf8');
+assert.equal(uploadedMonth,fs.readFileSync(path.join(TRANSCRIPTS_DIR,notePath),'utf8'));
+assert(!uploadedMonth.includes('#read new offline'));
+assert(![...changedTranscriptFiles].includes(notePath));
+console.log('PASS rebuilt mixed transcript on local rclone excludes deleted messages');
+activeSocket.end();
 process.exit(0);
 '''
     (root/'server.js').write_text(code)

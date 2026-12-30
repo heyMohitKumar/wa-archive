@@ -1,5 +1,5 @@
 import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';
-import {initFences,eraseRecords,safeFolder,hash,installRecordCleanup,recordBatch} from './erase-store.js';
+import {initFences,eraseRecords,eraseMessages,safeFolder,hash,installRecordCleanup,recordBatch} from './erase-store.js';
 import {fileDigest,validMedia} from './archive-storage.js';
 export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,serial,busy,send,forget,index,segment,onRelease,
   inventory,assertOwner=()=>{},stopping=()=>false}){
@@ -28,7 +28,7 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
  function replay(id,msg,ts,history){if(!any||!id||!msg)return false;const s=hash(id),r=scope.get(s);return !!r && ((history&&ts>0&&ts<r.cut/1000)||!!hit.get(s,hash(msg)));}
  function link(a,b){if(!any)return;const x=hash(a),y=hash(b),l=scope.get(x),r=scope.get(y);if((!l&&!r)||(l?.epoch===r?.epoch))return;
    db.transaction(()=>{const newest=!r||(l&&l.cut>r.cut)?l:r;for(const [to,from] of [[x,y],[y,x]]){db.prepare('INSERT OR REPLACE INTO erased_scopes VALUES(?,?,?)').run(to,newest.cut,newest.epoch);db.prepare('INSERT OR IGNORE INTO erased_keys SELECT ?,mid FROM erased_keys WHERE scope=?').run(to,from);}})();}
- function folder(id,proposed){const epoch=any&&scope.get(hash(id))?.epoch;return epoch||reserved.has(fold(proposed))?`${proposed} [${(epoch||hash(id)).slice(0,10)}]`:proposed;}
+ function folder(id,proposed){const r=any&&scope.get(hash(id)),epoch=r?.cut&&r.epoch;return epoch||reserved.has(fold(proposed))?`${proposed} [${(epoch||hash(id)).slice(0,10)}]`:proposed;}
  const persist=j=>db.prepare('UPDATE inbox_deletions SET job=? WHERE token=?').run(JSON.stringify(j),j.token);
  const chat=db.prepare('SELECT * FROM chats WHERE chat_id=?');
  const conflicts=()=>{throw Error('Folder ownership is ambiguous; deletion stopped.');};
@@ -50,11 +50,8 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
      FROM messages WHERE media_rel_path IS NOT NULL`).iterate())
      if(match(m.p)&&!owners.has(m.chat_id))conflicts();
  }
- const commit=db.transaction((id,confirm,instance)=>{
-   const c=chat.get(id);
-   if(!c||!instance||c.incarnation!==instance||confirm!==c.display_name)
-     throw Error('Chat changed or confirmation did not match. Reopen Chat Info.');
-   const aliases=new Set([id]);
+ function linked(c){
+   const id=c.chat_id,aliases=new Set([id]);
    if(!c.is_group){
      const contacts=db.prepare('SELECT id,pn_jid,lid_jid FROM contacts WHERE id=? OR pn_jid=? OR lid_jid=?');
      for(const r of contacts.all(id,id,id))for(const v of Object.values(r))if(v)aliases.add(v);
@@ -64,11 +61,22 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
          throw Error('Conflicting linked contacts. Verify the contact before deleting.');
      }
    }
+   return aliases;
+ }
+ const pendingFiles=db.prepare(`SELECT 1 FROM inbox_deletions WHERE json_extract(job,'$.owner.chat')=?
+   AND json_extract(job,'$.stage')='folders' LIMIT 1`);
+ const cleaning=id=>!!pendingFiles.get(id);
+ const commit=db.transaction((id,confirm,instance)=>{
+   const c=chat.get(id);
+   if(!c||!instance||c.incarnation!==instance||confirm!==c.display_name)
+     throw Error('Chat changed or confirmation did not match. Reopen Chat Info.');
+   const aliases=linked(c);
    const job={token:randomUUID(),cut:Date.now(),aliases:[...aliases],instances:[],folders:[],stage:'records'};
    const removed=[];
    for(const a of aliases){
      const row=chat.get(a);
      if(!row)continue;
+     if(cleaning(a))throw Error('Message cleanup is pending. Wait for storage verification.');
      if(spaceHold(row))throw Error('Space copy pending. Retry or remove the pending entry before deleting this chat.');
      const p=row.folder_rel_path,driveId=row.drive_folder_id||null;
      if(!safeFolder(p)||!p.startsWith(c.is_group?'Groups/':'Chats/')||row.is_group!==c.is_group||
@@ -124,6 +132,78 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
    for(const row of removed)send({type:'chat_deleted',...row,token:job.token});
    notify();
    return {cleanup:job.token,removed,pending:true};
+ }
+ function localStamp(p){
+   const local=path.join(roots[p.split('/')[2]==='Media'?1:0],p);
+   const s=fs.lstatSync(local,{throwIfNoEntry:false});
+   if(!s)return null;
+   if(!s.isFile()||fs.realpathSync(local)!==local)conflicts();
+   return [s.dev,s.ino,s.size,s.ctimeMs].join(':');
+ }
+ // Validate before any optional WhatsApp request and again in the transaction.
+ // Only the selected messages are retired. In particular, leave the chat's
+ // incarnation, notes, lifecycle and the rest of its history alone.
+ function messagePlan(id,instance,ids){
+   const c=chat.get(id);
+   if(!c||!instance||c.incarnation!==instance)throw Error('Conversation changed. Reopen it and select the messages again.');
+   const aliases=linked(c),folder=c.folder_rel_path;
+   if(!safeFolder(folder)||!folder.startsWith(c.is_group?'Groups/':'Chats/')||reserved.has(fold(folder)))conflicts();
+   checkLocal({path:folder,driveId:c.drive_folder_id},new Set([id]));
+   const selected=JSON.stringify(ids);
+   const rows=db.prepare(`SELECT msg_id,year_month,media_rel_path,media_status,drive_file_id FROM messages
+     WHERE chat_id=? AND msg_id IN (SELECT value FROM json_each(?))`).all(id,selected);
+   if(rows.length!==ids.length)throw Error('A selected message is no longer available. Refresh the conversation.');
+   for(const alias of aliases)if(alias!==id&&db.prepare(`SELECT 1 FROM messages WHERE chat_id=?
+     AND msg_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(alias,selected))
+     throw Error('Linked conversations are still merging. Retry after the merge.');
+   const files=new Map(),months=new Set();
+   for(const m of rows){
+     if(!/^\d{4}-(0[1-9]|1[012])$/.test(m.year_month))conflicts();
+     months.add(m.year_month);
+     const p=m.media_rel_path;
+     if(!p)continue;
+     if(!validMedia(p)||!p.startsWith(folder+'/Media/'))conflicts();
+     if(spaceHold(c,null,p))throw Error('Space copy pending. Wait for it to finish or remove the pending entry.');
+     if(m.media_status!=='saved')continue;
+     const fileId=m.drive_file_id||null;
+     if(files.has(p)&&files.get(p).fileId!==fileId)conflicts();
+     files.set(p,{p,fileId,stamp:localStamp(p)});
+   }
+   // Check empty-month transcript ownership before requesting any revocation.
+   const remains=db.prepare(`SELECT 1 FROM messages WHERE chat_id=? AND year_month=?
+     AND msg_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`);
+   const transcripts=[];
+   for(const ym of months){
+     const k=id+'|||'+ym;
+     const p=remains.get(id,ym,selected)?null:`${folder}/Transcripts/WhatsApp Chat - ${segment(c.display_name,50)}-${ym}.md`;
+     if(p)files.set(p,{p,fileId:null,stamp:localStamp(p)});
+     transcripts.push({k,p});
+   }
+   return {c,aliases,files,transcripts};
+ }
+ const referenced=db.prepare('SELECT 1 FROM messages WHERE media_rel_path=? OR drive_file_id=? LIMIT 1');
+ const hasMonth=db.prepare('SELECT 1 FROM messages WHERE chat_id=? AND year_month=? LIMIT 1');
+ const commitMessages=db.transaction((id,instance,ids)=>{
+   const {c,aliases,files,transcripts}=messagePlan(id,instance,ids);
+   eraseMessages(db,id,aliases,ids);
+   for(const f of files.values())if(referenced.get(f.p,f.fileId))files.delete(f.p);
+   for(const {k,p} of transcripts){
+     if(p)db.prepare("DELETE FROM archive_work WHERE (kind='dirty' AND k=?) OR (kind='upload' AND k=?)").run(k,p);
+     else db.prepare("INSERT OR IGNORE INTO archive_work VALUES('dirty',?)").run(k);
+   }
+   const token=randomUUID();
+   if(files.size){
+     const owner={chat:id,instance,folder:c.folder_rel_path,driveId:c.drive_folder_id||null};
+     const job={token,owner,folders:[],files:[...files.values()],stage:'folders'};
+     db.prepare('INSERT INTO inbox_deletions(token,job) VALUES(?,?)').run(token,JSON.stringify(job));
+   }
+   return {token,pending:files.size>0};
+ });
+ function removeMessages(id,instance,ids){
+   const result=commitMessages.immediate(id,instance,ids);
+   any=true;
+   if(result.pending){kick();notify();}
+   return result;
  }
  async function localRemove(root,rel){if(!safeFolder(rel))throw Error('Unsafe cleanup path');const parent=path.join(root,path.dirname(rel));try{if(await fs.promises.realpath(parent)!==path.join(await fs.promises.realpath(root),path.dirname(rel)))throw Error('Unexpected local directory link');}catch(e){if(e.code==='ENOENT')return;throw e;}await fs.promises.rm(path.join(root,rel),{recursive:true,force:true});}
  async function listing(target,flags){try{return JSON.parse((await exec('rclone',['lsjson',target,...flags,'--no-mimetype','--no-modtime'],{maxBuffer:16*1024*1024})).stdout);}catch(e){if(e.code===3||e.code===4)return [];throw e;}}
@@ -226,6 +306,68 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
    for(const root of roots)await localRemove(root,f.path);
    f.complete=true;persist(j);
  }
+ // A selective job cannot claim a replacement folder, local file or Drive ID.
+ // A new message can repopulate an empty month while cleanup is queued.
+ function checkMessageFile(owner,f,view){
+   const c=chat.get(owner.chat),parts=f.p.split('/');
+   if(c?.incarnation!==owner.instance||c.folder_rel_path!==owner.folder||rootOf(f.p)!==owner.folder||
+     owner.driveId&&c.drive_folder_id!==owner.driveId||
+     drive&&c.drive_folder_id&&view.byPath.get(owner.folder)?.[0]?.ID!==c.drive_folder_id)held();
+   if(parts[2]==='Transcripts'){
+     const ym=parts[3]?.match(/(\d{4}-\d{2})\.md$/)?.[1];
+     if(!ym||parts.length!==4||parts[3]!==`WhatsApp Chat - ${segment(c.display_name,50)}-${ym}.md`)held();
+     if(hasMonth.get(owner.chat,ym))return false;
+   }else if(!validMedia(f.p))held();
+   if(referenced.get(f.p,f.fileId))return false;
+   const stamp=localStamp(f.p);
+   if(stamp&&stamp!==f.stamp)held();
+   return true;
+ }
+ async function cleanFile(owner,f,view){
+    const parts=f.p.split('/'),folder=rootOf(f.p);
+    if(!safeFolder(folder)||!['Media','Transcripts'].includes(parts[2])||
+      parts.some(s=>!s||s==='.'||s==='..'||s.includes('\\')))held();
+    if(owner){
+      if(!checkMessageFile(owner,f,view))return;
+    }else{
+      // A late alias merge may have moved the surviving messages.
+      if(referenced.get(f.p,f.fileId))return;
+      if(parts[2]==='Transcripts'){
+        const c=db.prepare('SELECT * FROM chats WHERE folder_rel_path=?').get(folder);
+        const ym=parts.at(-1).match(/(\d{4}-\d{2})\.md$/)?.[1];
+        if(c&&ym&&parts.at(-1)===`WhatsApp Chat - ${segment(c.display_name,50)}-${ym}.md`&&hasMonth.get(c.chat_id,ym))return;
+      }
+    }
+    assertOwner(f.p);
+    let target=`${remote}/${f.p}`,flags=[];
+    const entry=drive&&view.byPath.get(f.p)?.[0];
+    if(owner&&drive){
+      const parent=view.byPath.get(folder)?.[0];
+      if(view.unsafe(f.p)||parent&&(!parent.IsDir||!parent.ID)||!parent&&(f.fileId||entry))held();
+      if(parent){
+        flags=['--drive-root-folder-id',parent.ID];
+        target=remote.split(':')[0]+':'+parts.slice(2).join('/');
+      }
+    }
+    const stat=await listing(target,[...flags,'--stat','--hash','--hash-type','MD5']);
+    if(owner&&!checkMessageFile(owner,f,view))return;
+    if(Array.isArray(stat)){
+      if(owner&&entry)held();
+    }else{
+      const md5=stat.Hashes?.md5;
+      if(stat.IsDir||stat.OrigID&&stat.OrigID!==stat.ID||f.fileId&&stat.ID!==f.fileId||
+        drive&&(!stat.ID||entry?.ID!==stat.ID||entry.Hashes?.md5&&entry.Hashes.md5!==md5))held();
+      // Without an archived Drive ID, require the original local bytes as
+      // independent evidence. Never trust a replacement at the same path.
+      const verifyBytes=owner ? (!f.fileId||localStamp(f.p)) : drive&&!f.fileId;
+      if(verifyBytes&&!localMatches(f.p,md5))held();
+      if(referenced.get(f.p,stat.ID||null))return;
+      await exec('rclone',['deletefile',target,...flags,'--drive-skip-shortcuts','--drive-use-trash=false','--retries','1']);
+      if(owner&&!checkMessageFile(owner,f,view))return;
+    }
+    const root=roots[parts[2]==='Transcripts'?0:1],local=path.join(root,f.p);
+    try{if(fs.realpathSync(local)!==local)held();fs.unlinkSync(local);}catch(e){if(e.code!=='ENOENT')throw e;}
+ }
  async function clean(j){if(j.stage==='folders'){
    // Fresh recursive inventory is mandatory on *every* Drive attempt, even
    // after a restart or manual retry. Never substitute the warm sync cache.
@@ -235,12 +377,19 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
      for(const top of tops){
        const matches=parents.filter(x=>x.Path.replace(/\/$/,'')===top);
        const [root]=matches;
+       if(!matches.length&&j.owner&&!j.owner.driveId&&!view.byPath.has(j.owner.folder)&&!j.files.some(f=>f.fileId))continue;
        if(matches.length!==1||!root.IsDir||!root.ID||root.OrigID&&root.OrigID!==root.ID)held();
      }
      // A move or shortcut can expose the same file ID outside this folder.
      // Never remove that object through either of the paths.
-     if(j.folders.length){
+     if(j.folders.length||j.owner){
        const paths=new Map();
+       if(j.owner)for(const f of j.files){
+         const id=f.fileId||view.byPath.get(f.p)?.[0]?.ID;
+         if(!id)continue;
+         if(paths.has(id))held();
+         paths.set(id,hash(f.p));
+       }
        for(const r of db.prepare('SELECT digest,file_id FROM inbox_erase_files WHERE token=? AND file_id IS NOT NULL').iterate(j.token)){
          if(paths.has(r.file_id))held();
          paths.set(r.file_id,r.digest);
@@ -249,20 +398,8 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
          if(paths.has(item.ID)&&hash(p)!==paths.get(item.ID))held();
      }
    }
-   for(const f of j.files||[]){const parts=f.p.split('/'),folder=parts.slice(0,2).join('/');if(!safeFolder(folder)||!['Media','Transcripts'].includes(parts[2])||parts.some(s=>!s||s==='.'||s==='..'||s.includes('\\')))throw Error('Unsafe alias cleanup path');
-     if(db.prepare('SELECT 1 FROM messages WHERE media_rel_path=? LIMIT 1').get(f.p))continue;
-     if(parts[2]==='Transcripts'){const c=db.prepare('SELECT * FROM chats WHERE folder_rel_path=?').get(folder),ym=parts.at(-1).match(/(\d{4}-\d{2})\.md$/)?.[1];if(c&&ym&&parts.at(-1)===`WhatsApp Chat - ${segment(c.display_name,50)}-${ym}.md`&&db.prepare('SELECT 1 FROM messages WHERE chat_id=? AND year_month=? LIMIT 1').get(c.chat_id,ym))continue;}
-     assertOwner(f.p);
-     const stat=await listing(`${remote}/${f.p}`,['--stat','--hash','--hash-type','MD5']);
-     if(!Array.isArray(stat)){
-       if(stat.IsDir||stat.OrigID&&stat.OrigID!==stat.ID||f.fileId&&stat.ID!==f.fileId||
-          drive&&(!stat.ID||view.byPath.get(f.p)?.[0]?.ID!==stat.ID||!f.fileId&&!localMatches(f.p,stat.Hashes?.md5)))held();
-       if(db.prepare('SELECT 1 FROM messages WHERE media_rel_path=? OR drive_file_id=? LIMIT 1').get(f.p,stat.ID||null))continue;
-       await exec('rclone',['deletefile',`${remote}/${f.p}`,'--drive-skip-shortcuts','--drive-use-trash=false']);
-     }
-     const root=roots[parts[2]==='Transcripts'?0:1],local=path.join(root,f.p);
-     try{if(fs.realpathSync(local)!==local)held();fs.unlinkSync(local);}catch(e){if(e.code!=='ENOENT')throw e;}
-   }
+   if(j.owner)checkLocal({path:j.owner.folder,driveId:j.owner.driveId},new Set([j.owner.chat]));
+   for(const f of j.files||[])await cleanFile(j.owner,f,view);
    for(const f of j.folders)if(!f.complete)await cleanFolder(j,f,view);
    j.stage='index';persist(j);notify();}
    if(j.stage!=='index')throw Error('Unrecognized deletion stage');
@@ -321,6 +458,7 @@ export function createErasure({db,spaceHold=()=>false,dir,roots,remote,exec,seri
  function kick(){if(!queued&&!stopping()){queued=true;setImmediate(step);}}
  setInterval(kick,10000).unref();
  if(pending())kick();
- return {remove,replay,link,pruneMerge,folder,reserved:p=>reserved.has(fold(p)),working:()=>working,pending,recordsPending,
+ return {remove,removeMessages,messagePlan,cleaning,replay,link,pruneMerge,folder,chatErased:id=>scope.get(hash(id))?.cut>0,
+   reserved:p=>reserved.has(fold(p)),working:()=>working,pending,recordsPending,
    retry:()=>{db.exec('UPDATE inbox_deletions SET next_try=0');kick();},status:()=>db.prepare('SELECT token,attempts,next_try,problem,json_extract(job,\'$.stage\') stage FROM inbox_deletions').all()};
 }

@@ -19,9 +19,10 @@ function eraseFixture(t){
     CREATE TABLE messages(chat_id TEXT,msg_id TEXT,from_me INTEGER DEFAULT 0,timestamp INTEGER,
       media_status,media_category,year_month DEFAULT '2026-01',file_name,sender_name,sender_jid,
       drive_file_id,media_rel_path,text_content,raw_message,wa_key,msg_type,message_pinned,reply_to_id,
-      reply_to_preview,edited_at,revoked_at,PRIMARY KEY(chat_id,msg_id));
+      reply_to_preview,edited_at,revoked_at,revoke_label,PRIMARY KEY(chat_id,msg_id));
     CREATE VIRTUAL TABLE messages_fts USING fts5(chat_id UNINDEXED,msg_id UNINDEXED,text_content);
     CREATE TABLE wa_delivery(chat,id,phase,wire,viewed DEFAULT 0,ui_seen DEFAULT 0,PRIMARY KEY(chat,id));
+    CREATE TABLE pending_mutations(chat,id,kind);
     CREATE TABLE archive_rename_jobs(jid PRIMARY KEY,old_folder);
     INSERT INTO contacts VALUES('a@pn','a@pn','b@lid');
     INSERT INTO chats(chat_id,display_name,folder_rel_path,drive_folder_id) VALUES
@@ -38,7 +39,7 @@ function eraseFixture(t){
   fs.mkdirSync(path.dirname(local),{recursive:true});fs.writeFileSync(local,'fixture');
   const state={scans:0,writes:[],events:[],index:0,fault:null,removed:false,local};
   const folder={Path:'Name',IsDir:true,ID:'folder'};
-  const media={Path:'Media/one',ID:'image',IsDir:false};
+  const media={Path:'Media/one',ID:'image',IsDir:false,Hashes:{md5:'4cf9d4f0069fc18fb3fcc0a50dceb852'}};
   function tree(){
     if(state.empty)return [];
     if(state.fault==='shortcut')return [{...media,OrigID:'shortcut-id'}];
@@ -56,7 +57,7 @@ function eraseFixture(t){
     return [folder];
   }
   function open(){
-    worker=createErasure({db,dir,roots,remote:'fake:Archive',serial:fn=>fn(),stopping:()=>halt,
+    worker=createErasure({db,dir,roots,remote:'fake:Archive',segment:s=>s,serial:fn=>fn(),stopping:()=>halt,
       inventory:async()=>{
         state.scans++;
         if(state.fault==='offline')throw Error('private diagnostic');
@@ -66,12 +67,22 @@ function eraseFixture(t){
       },
       exec:async(cmd,args)=>{
         const [op,target]=args;
+        if(args.includes('--stat')){
+          assert.equal(target,'fake:Media/one');
+          assert.equal(args[args.indexOf('--drive-root-folder-id')+1],'folder');
+          return {stdout:JSON.stringify(tree()[0])};
+        }
         if(op==='lsjson')return {stdout:JSON.stringify(target==='fake:Archive/Chats'?parent():tree())};
         state.writes.push(op);
         if(op==='delete'){
           assert.equal(target,'fake:');assert.equal(args[args.indexOf('--drive-root-folder-id')+1],'folder');
           assert.equal(fs.readFileSync(args[args.indexOf('--files-from-raw')+1],'utf8'),'Media/one\n');
           assert(args.includes('--drive-skip-shortcuts'));assert(args.includes('--drive-use-trash=false'));
+          state.empty=true;
+        }else if(op==='deletefile'){
+          assert.equal(target,'fake:Media/one');
+          assert.equal(args[args.indexOf('--drive-root-folder-id')+1],'folder');
+          assert(args.includes('--drive-use-trash=false')&&args.includes('--drive-skip-shortcuts'));
           state.empty=true;
         }else if(op==='rmdir'){assert.equal(target,'fake:Archive/Chats/Name');assert(state.empty);state.removed=true;}
         else assert.fail('Unexpected write');
@@ -80,7 +91,7 @@ function eraseFixture(t){
     });
   }
   open();
-  return {state,get db(){return db;},get worker(){return worker;},inbox,inc,
+  return {state,roots,get db(){return db;},get worker(){return worker;},inbox,inc,
     remove:()=>worker.remove('a@pn','Name',inc),
     restart(){db.close();db=new DB(file);open();}};
 }
@@ -133,6 +144,86 @@ test('fresh ownership check on each retry holds duplicate, renamed, changed, sha
   assert.equal(f.worker.status()[0].stage,'index');
   state.fault=null;f.worker.retry();await until(()=>!f.worker.pending());
   assert.deepEqual(state.writes,['delete','rmdir']);assert.equal(state.index,2);
+});
+test('message erasure fences just selected IDs across restart and rechecks file ownership on retry',async t=>{
+  const f=eraseFixture(t),{state,inc}=f;
+  const chat='a@pn',erase=ids=>f.worker.removeMessages(chat,inc,ids);
+  f.db.exec(`INSERT INTO messages(chat_id,msg_id,text_content,timestamp) VALUES('a@pn','keep','Keep me',12);
+    INSERT INTO messages_fts(chat_id,msg_id,text_content) VALUES('a@pn','keep','Keep me');
+    INSERT INTO wa_delivery(chat,id,wire) VALUES('a@pn','old','wire');
+    INSERT INTO pending_mutations VALUES('a@pn','old','edit');
+    INSERT INTO pending_mutations VALUES('b@lid','old','edit');
+    UPDATE messages SET timestamp=13,message_pinned=1 WHERE msg_id='old'`);
+  assert.throws(()=>erase(['old','missing']),/no longer/);
+  assert.equal(f.inbox.one(chat).msg_count,2);
+  assert.equal(f.inbox.one(chat).unread_count,1);
+  assert(!f.worker.replay(chat,'old'));
+  state.fault='offline';
+  assert(erase(['old']).pending);
+  assert.equal(f.inbox.one(chat).msg_count,1);
+  assert.equal(f.inbox.one(chat).last_message_preview,'Keep me');
+  assert.equal(f.inbox.one(chat).last_message_ts,12);
+  assert.equal(f.inbox.one(chat).unread_count,0);
+  assert.equal(f.inbox.one(chat).incarnation,inc);
+  assert(!f.db.prepare('SELECT 1 FROM pending_mutations').get());
+  assert.throws(f.remove,/cleanup is pending/);
+  f.restart();
+  for(const id of [chat,'b@lid']){
+    assert(f.worker.replay(id,'old'));
+    assert(!f.worker.replay(id,'older',1,true));
+    assert.equal(f.worker.folder(id,'Chats/Name'),'Chats/Name');
+  }
+  assert(!f.worker.replay('other','old'));
+  await until(()=>f.worker.status()[0]?.attempts===1);
+  let attempts=1;
+  for(const fault of ['duplicate','duplicate-root','shortcut','different','moved-media','replaced']){
+    state.fault=fault;attempts++;f.worker.retry();
+    await until(()=>f.worker.status()[0]?.attempts===attempts);
+    assert.deepEqual(state.writes,[]);
+    assert(fs.existsSync(state.local));
+  }
+  state.fault=null;f.worker.retry();
+  await until(()=>!f.worker.pending());
+  assert.deepEqual(state.writes,['deletefile']);
+  assert(!fs.existsSync(state.local));
+  assert.deepEqual(f.db.prepare('SELECT msg_id FROM messages_fts ORDER BY msg_id').pluck().all(),['different','keep']);
+  f.db.exec("INSERT INTO message_substrings(message_substrings,rank) VALUES('integrity-check',1)");
+});
+test('shared media survives selective deletion and a failed transaction leaves no replay fence',t=>{
+  const f=eraseFixture(t),{db,worker,state,inc}=f;
+  db.exec(`INSERT INTO messages(chat_id,msg_id,media_status,media_category,media_rel_path,drive_file_id)
+    VALUES('a@pn','keep','saved','Photos','Chats/Name/Media/one','image');
+    CREATE TRIGGER fail_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'simulated'); END`);
+  const erase=()=>worker.removeMessages('a@pn',inc,['old']);
+  assert.throws(erase,/simulated/);
+  assert(!worker.replay('a@pn','old'));
+  assert(!db.prepare('SELECT 1 FROM erased_keys').get());
+  assert(db.prepare("SELECT 1 FROM messages_fts WHERE msg_id='old'").get());
+  db.exec('DROP TRIGGER fail_delete');
+  assert.equal(erase().pending,false);
+  assert.equal(worker.pending(),0);
+  assert(fs.existsSync(state.local));
+  assert.equal(f.inbox.one('a@pn').saved_media_count,1);
+});
+test('message cleanup protects a replaced local file and a repopulated transcript month',async t=>{
+  const f=eraseFixture(t),{db,worker,state,inc}=f;
+  const folder=path.join(f.roots[0],'Chats/Name/Transcripts');
+  const transcript=path.join(folder,'WhatsApp Chat - Name-2026-01.md');
+  fs.mkdirSync(folder,{recursive:true});
+  fs.writeFileSync(transcript,'Previous version');
+  assert(worker.removeMessages('a@pn',inc,['old']).pending);
+  fs.writeFileSync(state.local,'Different bytes');
+  await until(()=>worker.status()[0]?.attempts===1);
+  assert.deepEqual(state.writes,[]);
+  assert.equal(fs.readFileSync(state.local,'utf8'),'Different bytes');
+  // A later arrival now owns the file and the same transcript month.
+  db.exec(`INSERT INTO messages(chat_id,msg_id,media_rel_path) VALUES('a@pn','later','Chats/Name/Media/one')`);
+  fs.writeFileSync(transcript,'New month contents');
+  worker.retry();
+  await until(()=>!worker.pending());
+  assert.deepEqual(state.writes,[]);
+  assert.equal(fs.readFileSync(transcript,'utf8'),'New month contents');
+  assert(fs.existsSync(state.local));
 });
 test('local ambiguity, shared files, linked moves, pending renames and interrupted commits fail closed',t=>{
   const f=eraseFixture(t),{db}=f;
