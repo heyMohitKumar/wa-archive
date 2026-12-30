@@ -793,6 +793,150 @@ assert.equal(uploadedMonth,fs.readFileSync(path.join(TRANSCRIPTS_DIR,notePath),'
 assert(!uploadedMonth.includes('#read new offline'));
 assert(![...changedTranscriptFiles].includes(notePath));
 console.log('PASS rebuilt mixed transcript on local rclone excludes deleted messages');
+// Link only the chosen missed message. Preserve original captions, manual
+// entries and previous decisions, then exercise real delivery and replay.
+const freshKey=()=>crypto.randomBytes(16).toString('hex');
+const noteRequest=(body,key=freshKey())=>fetch(url+'/api/spaces',{method:'POST',headers:{
+  'Content-Type':'application/json','X-Archive-Action':'spaces','X-Archive-Operation':key},body:JSON.stringify(body)});
+const notesPage=async()=>await (await fetch(url+'/api/messages?'+new URLSearchParams({chat_id:account,limit:100}))).json();
+const tagNote=id=>notesEvent(id,{imageMessage:{...incoming('x').message.imageMessage,caption:'#Unassigned my photo'}});
+await arrive(tagNote('unmatched1'));
+await arrive(tagNote('unmatched2'));
+await idle();
+assert.equal((await notesPage()).find(m=>m.msg_id==='unmatched2').unassigned_tag,'#unassigned');
+const tagTarget=await privatePost({action:'create-space',name:'Tag target'});
+const bodyLink={action:'link-hashtag',chat_id:account,incarnation:noteOwner.incarnation,
+  msg_id:'unmatched2',space_id:tagTarget,hashtag:'#unassigned'};
+for (const change of [{incarnation:'stale'},{hashtag:'#wrong'},{space_id:reading},{chat_id:jid},{msg_id:'inbound'}])
+  assert.equal((await noteRequest({...bodyLink,...change})).status,409);
+const linkToken=freshKey(),linkedNote=await (await noteRequest(bodyLink,linkToken)).json();
+assert.equal((await (await noteRequest(bodyLink,linkToken)).json()).id,linkedNote.id);
+assert.equal((await noteRequest(bodyLink)).status,409);
+assert.equal((await detailOf(linkedNote.id)).source.text,'my photo');
+assert.equal(row('unmatched2',account).text_content,'#Unassigned my photo');
+assert.equal(routed('unmatched1').length,0);
+assert(!(await notesPage()).find(m=>m.msg_id==='unmatched1').unassigned_tag);
+await arrive(tagNote('unmatched2'));
+await arrive(tagNote('next-photo'));
+assert.equal(routed('unmatched2').length,1);
+assert.equal(routed('next-photo')[0].space_id,tagTarget);
+const preset=await privatePost({action:'create-space',name:'Preset',hashtag:'ScAn'});
+assert.equal((await noteRequest({action:'create-space',name:'Same',hashtag:'#SCAN'})).status,409);
+await arrive(notesEvent('preconfigured','#scan some text'));
+assert.equal(routed('preconfigured')[0].space_id,preset);
+const manualTarget=await privatePost({action:'create-space',name:'Manual target'});
+await arrive(notesEvent('already','#choose keep'));
+const savedNote=await privatePost({action:'save-message',chat_id:account,incarnation:noteOwner.incarnation,
+  space_id:manualTarget,msg_id:'already',note:'Private annotation'});
+assert.equal((await privatePost({...bodyLink,msg_id:'already',space_id:manualTarget,hashtag:'#choose'})),savedNote);
+assert.equal(db.prepare('SELECT count(*) FROM space_entries WHERE space_id=?').pluck().get(manualTarget),1);
+assert.equal((await detailOf(savedNote)).text,'Private annotation');
+const extraTag=await privatePost({action:'create-space',name:'Second tag'});
+await arrive(notesEvent('two-tags','#scan #newtag keep both private'));
+const added=await privatePost({...bodyLink,msg_id:'two-tags',space_id:extraTag,hashtag:'#newtag'});
+assert.equal((await detailOf(added)).source.text,'keep both private');
+assert.equal(routed('two-tags').length,2);
+assert.deepEqual(privateCalls,[]);
+console.log('PASS link a missed hashtag once, skip unrelated history, preserve manual saves and route future Notes captions');
+
+const sentFromSpaces=[];
+activeSocket.sendMessage=async(dest,payload,opts)=>{
+  const media=payload.image || payload.document;
+  const bytes=media && fs.readFileSync(media.url);
+  sentFromSpaces.push({dest,payload,bytes});
+  return {key:{fromMe:true,id:opts.messageId,remoteJid:dest},messageTimestamp:now,
+    message:media?{imageMessage:{caption:payload.caption,contextInfo:payload.contextInfo}}:
+      dest===account?{conversation:payload.text}:
+      {extendedTextMessage:{text:payload.text,contextInfo:payload.contextInfo}}};
+};
+const forwardBody=async(space_id,ids,destination=group)=>({space_id,ids,destination,key:freshKey(),
+  incarnation:stmtGetChat.get(destination).incarnation,revisions:await Promise.all(ids.map(async id=>(await detailOf(id)).forwardKey))});
+const postForward=(data,action='forward-space',route='forward-space')=>fetch(url+'/api/'+route,{method:'POST',
+  headers:{'Content-Type':'application/json','X-Archive-Action':action},body:JSON.stringify(data)});
+const complete=async data=>{
+  const res=await postForward(data);
+  assert.equal(res.status,202,await res.text());
+  for(let i=0;i<300;i++){
+    const check=await (await fetch(url+'/api/forward-batch/'+data.key)).json();
+    if(check.state!=='sending')return check;
+    await new Promise(resolve=>setTimeout(resolve,30));
+  }
+  assert.fail('Forward job did not finish');
+};
+const recipients=await (await fetch(url+'/api/forward-targets?scope=chats')).json();
+assert(recipients.some(r=>r.id===group && r.is_group && r.incarnation===owner.incarnation));
+assert(recipients.some(r=>r.id===jid && !r.is_group && r.incarnation));
+assert(recipients.every(r=>!r.newNumber && stmtGetChat.get(r.id)));
+const job=await forwardBody('inbox',[privateList,privateEntry]);
+waConnectionStatus.state='connecting';
+assert.equal((await postForward(job)).status,503);
+waConnectionStatus.state='open';
+assert.equal((await postForward(job,'forward')).status,403);
+assert.equal((await postForward(job,'forward-space','forward-batch')).status,403);
+for(const [change,status] of [[{incarnation:'stale'},409],[{destination:'inbox'},409],[{space_id:reading},409],
+  [{revisions:['bad']},400],[{ids:[privateList,privateList]},400],[{text:'do not send'},400],
+  [{ids:Array(51).fill(privateList)},400],[{revisions:[job.revisions[1],job.revisions[0]]},409]]){
+  assert.equal((await postForward({...job,...change})).status,status);
+}
+const staleJob=await forwardBody(preset,[routed('preconfigured')[0].id]);
+await arrive(notesEvent('preconfigured',{protocolMessage:{key:notesEvent('preconfigured','').key,
+  editedMessage:{conversation:'#scan different'},timestampMs:(now+2)*1000}}));
+assert.equal((await postForward(staleJob)).status,409);
+assert.equal(sentFromSpaces.length,0);
+const done=await complete(job);
+assert.equal(done.state,'complete',done.error);
+assert.equal((await (await postForward(job)).json()).done,2);
+assert.deepEqual(sentFromSpaces.map(x=>x.payload.text),['Edited fixture','☐ Two']);
+assert(sentFromSpaces.every(x=>x.dest===group&&x.payload.contextInfo.isForwarded));
+const mediaJob=await forwardBody('inbox',[retained],jid);
+const sentCopy=await complete(mediaJob);
+assert.equal(sentCopy.state,'complete',sentCopy.error);
+assert(sentFromSpaces.at(-1).bytes.equals(png));
+assert.equal(sentFromSpaces.at(-1).dest,jid);
+assert(!JSON.stringify(sentFromSpaces).includes('Private annotation'));
+const sentReference=await complete(await forwardBody(tagTarget,[linkedNote.id],jid));
+assert.equal(sentReference.state,'complete',sentReference.error);
+assert.equal(sentFromSpaces.at(-1).payload.caption,'my photo');
+assert(sentFromSpaces.at(-1).bytes.equals(png));
+assert.equal((await detailOf(linkedNote.id)).source.text,'my photo');
+const noLoop=await privatePost({action:'create-entry',space_id:tagTarget,text:'#scan forwarded'});
+const beforeRoutes=db.prepare('SELECT count(*) FROM space_entries WHERE space_id=?').pluck().get(preset);
+assert.equal((await complete(await forwardBody(tagTarget,[noLoop],account))).state,'complete');
+assert.equal(db.prepare('SELECT count(*) FROM space_entries WHERE space_id=?').pluck().get(preset),beforeRoutes);
+assert.deepEqual(privateCalls,[]);
+console.log('PASS explicit Space forwards to chat and group: order, stale selection, replay, annotations, hidden tags, checklist and independent media');
+
+// Forward a file uploaded directly to the Space, including its edited caption.
+const uploadNote=await fetch(url+'/api/spaces/upload',{method:'POST',body:png,headers:{
+  'Content-Type':'application/octet-stream','X-Archive-Action':'spaces','X-Archive-Operation':freshKey(),
+  'X-Space-File':encodeURIComponent(JSON.stringify({space_id:tagTarget,name:'photo.png',mime:'image/png',caption:'Old'}))}});
+assert.equal(uploadNote.status,200);
+const uploadEntry=(await uploadNote.json()).id;
+const oldCaption=await forwardBody(tagTarget,[uploadEntry]);
+await privatePost({action:'update-entry',entry_id:uploadEntry,version:1,text:'New caption'});
+assert.equal((await postForward(oldCaption)).status,409);
+assert.equal((await complete(await forwardBody(tagTarget,[uploadEntry]))).state,'complete');
+assert.equal(sentFromSpaces.at(-1).payload.caption,'New caption');
+assert(sentFromSpaces.at(-1).bytes.equals(png));
+
+// A corrupt second attachment must stop the job before the following note.
+await idle();
+const secondPhoto=routed('next-photo')[0].id;
+const corruptPath=path.join(MEDIA_OUTBOX_DIR,row('next-photo',account).media_rel_path);
+const goodBytes=fs.readFileSync(corruptPath);
+const partialJob=await forwardBody(tagTarget,[noLoop,secondPhoto,linkedNote.id],jid);
+const sentBefore=sentFromSpaces.length;
+fs.writeFileSync(corruptPath,Buffer.alloc(goodBytes.length));
+try {
+  const stopped=await complete(partialJob);
+  assert.equal(stopped.state,'stopped');
+  assert.match(stopped.error,/incomplete or changed/);
+  assert.deepEqual(stopped.sent,[linkedNote.id]);
+  assert.equal((await (await postForward(partialJob)).json()).done,1);
+  assert.equal(sentFromSpaces.length,sentBefore+1);
+  assert(!fs.readdirSync(MEDIA_TMP_DIR).some(name=>name.startsWith('forward_')));
+} finally {fs.writeFileSync(corruptPath,goodBytes);}
+console.log('PASS Space uploads, edited captions, corrupt media, partial progress and no duplicate send on retry');
 activeSocket.end();
 process.exit(0);
 '''

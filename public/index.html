@@ -124,6 +124,7 @@
           <button id="entry-download" class="btn-ghost btn-sm" hidden>Download</button>
           <button id="entry-move" class="btn-ghost btn-sm">Move</button>
           <button id="entry-copy" class="btn-secondary btn-sm">Copy to Space</button>
+          <button id="entry-forward" class="btn-ghost btn-sm" disabled>Forward</button>
           <button id="entry-delete" class="btn-ghost btn-sm space-danger">Delete</button>
         </div>
         <div id="space-history" tabindex="0" aria-label="Entries"></div>
@@ -619,6 +620,7 @@
     <form id="forward-form" class="forward-form">
       <header><h2 id="forward-heading">Forward message</h2><button type="button" class="icon-btn" id="forward-close" aria-label="Close">✕</button></header>
       <p id="forward-preview"></p>
+      <small id="forward-privacy" class="forward-note" hidden>Personal annotations and completed checklist items stay private.</small>
       <button type="button" id="forward-more" class="btn-ghost btn-sm">Select more messages</button>
       <label for="forward-filter">Find a chat or enter a new number</label><input id="forward-filter" class="compact-input" type="search" placeholder="Name, 10-digit mobile or +country code" maxlength="120" autocomplete="off">
       <label for="forward-to">Send to</label><select id="forward-to" size="6" required></select>
@@ -857,6 +859,7 @@
     <form id="destination-create" autocomplete="off" hidden>
       <input id="destination-name" aria-label="Space name" placeholder="Space name" maxlength="160" required>
       <input id="destination-icon" aria-label="Icon (optional)" placeholder="Icon (optional)" maxlength="64">
+      <input id="destination-hashtag" aria-label="Hashtag (optional)" placeholder="Hashtag for You (Notes), e.g. #read" maxlength="128">
     </form>
     <div id="destination-feedback" role="status" hidden></div>
     <footer>

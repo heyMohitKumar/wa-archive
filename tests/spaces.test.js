@@ -291,6 +291,7 @@ test('F: checklist ordering, hidden search, completion, recovery and independent
     await post({...tick,version:4,item_id:a.id});
     const done = await read();
     assert.ok(done.items.every(item=>item.checked));
+    assert.equal(done.forwardKey,undefined,'a completed checklist has nothing to forward');
     assert.deepEqual(done.items.map(item=>item.id),[c.id,b.id,a.id]);
     const html = await (await fetch(url+done.link)).text();
     assert.match(html,/Completed ✓/);
@@ -307,6 +308,7 @@ test('F: checklist ordering, hidden search, completion, recovery and independent
     assert.ok(items.every(item=>item.checked && !done.items.some(original=>original.id===item.id)));
     await post({...tick,version:5,item_id:items[0].id},400);
     await post({...tick,version:5,checked:false});
+    assert.match((await read()).forwardKey,/^[a-f0-9]{64}$/);
     assert.ok((await read(copy)).items.every(item=>item.checked));
     await post({action:'delete-entry',entry_id:copy,version:1,confirm:copy});
     await post({action:'update-entry',entry_id:id,version:6,pinned:true});
@@ -515,6 +517,9 @@ test('K: picker order, pinned and recent exclusions, archive, search and hashtag
     await edit(pinned,{pinned:true,hashtag:'Travel'});
     await edit(alpha,{hashtag:'#TRAvel'},409);
     await edit(alpha,{hashtag:'#two #tags'},400);
+    await post({action:'create-space',name:'Taken',hashtag:'#travel'},409);
+    await post({action:'create-space',name:'Invalid',hashtag:'two words'},400);
+    assert.deepEqual((await rows('?unassigned=1&archived=1')).map(s=>s.name),['alpha','Beta','Delta','Inbox','Zulu']);
     assert.deepEqual((await rows()).map(s=>s.name),['Pinned','alpha','Beta','Delta','Inbox','Zulu']);
     const id = await post({action:'create-entry',space_id:'inbox',text:'Test'});
     for (const destination of [alpha,beta,last,extra,pinned])
@@ -978,6 +983,8 @@ test('D: a direct reference follows edits but cannot bind to a recreated source'
     assert.equal((await fetch(app.url+'/api/messages?'+stale)).status,409);
     const e = await readEntry(app,reference);
     assert.equal(e.source,null); assert.equal(e.original,null); assert.equal(e.text,body.note);
+    assert.equal(e.forwardKey,undefined,'a private annotation alone cannot be forwarded');
+    assert.ok((await readEntry(app,independent)).forwardKey);
     const html = await (await fetch(app.url+e.link)).text();
     assert.match(html,/Original unavailable/);assert.doesNotMatch(html,/Revised content|Replacement/);
     assert.equal((await fetch(fileUrl(app,reference))).status,404);
@@ -1014,7 +1021,9 @@ test('C: capture hold, restart, interrupted upload, verified retry and identity-
     const retry = {action:'retry-copy',entry_id:id,version:1};
     await until(()=>asset()?.attempts>0,'failed source verification');
     assert.equal(asset().stage,'capture');
-    const waiting = (await readEntry(app,id)).source.file;
+    const pendingEntry = await readEntry(app,id);
+    assert.equal(pendingEntry.forwardKey,undefined,'a pending copy cannot forward just the caption');
+    const waiting = pendingEntry.source.file;
     assert.equal(waiting.stage,'capture'); assert.equal(waiting.retrying,true); assert.equal(waiting.url,null);
     const savedFiles=async()=>(await find(app,{scope:'spaces',category:'SavedFiles'})).rows.map(r=>r.id);
     assert.deepEqual(await savedFiles(),[],'a pending capture is not a saved file');

@@ -1,5 +1,5 @@
 // Private views share the archive event stream but never enter the chat composer.
-window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, photo, syncPhoto, highlightMatches, backToResults}) {
+window.archiveSpaces = function({isMobile, actions, toast, copy, forward, openOriginal, photo, syncPhoto, highlightMatches, backToResults}) {
   const $ = id => document.getElementById(id);
   const app = $('app'), dialog = $('space-dialog'), list = $('space-list');
   const timeline = $('space-history'), input = $('space-input'), thread = $('space-thread');
@@ -727,9 +727,9 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     const name = field('Space name',s?.name || '',160), icon = field('Icon (optional)',s?.icon || '',64);
     const tag = field('Hashtag (optional)',s?.hashtag || '',128);
     const body = editor(s?'Edit space':'New space',()=>{
-      const data = {icon:icon.value.trim()};
+      const data = {icon:icon.value.trim(),hashtag:tag.value.trim()};
       if (s?.id !== 'inbox') data.name = name.value;
-      if (s) save({action:'update-space',space_id:s.id,version:s.version,hashtag:tag.value,...data},()=>dialog.close());
+      if (s) save({action:'update-space',space_id:s.id,version:s.version,...data},()=>dialog.close());
       else save({action:'create-space',...data},id=>{
         dialog.close(); archived = false; resetListSearch(); select(id,true);
       });
@@ -737,7 +737,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     name.required = true;
     if (s?.id !== 'inbox') body.append(name);
     body.append(icon);
-    if (s) body.append(tag,el('small','space-hint','Route new messages from You (Notes) with this leading hashtag. Leave blank to turn off.'));
+    body.append(tag,el('small','space-hint','Set a tag like #read. Start a message or caption in You (Notes) with that tag to save it here. Leave blank to turn off.'));
     (s?.id === 'inbox' ? icon : name).focus();
   }
   function info() {
@@ -747,14 +747,14 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     profile.append(...identity(s,'Created '+date.format(s.created_at)));
     const update = values=>save({action:'update-space',space_id:s.id,version:s.version,...values},()=>dialog.close());
     body.append(profile);
-    if (s.hashtag) body.append(el('strong','space-pin',s.hashtag));
+    body.append(el('small','space-hint',s.hashtag ? `You (Notes) · ${s.hashtag}${s.archived?' (paused)':''}` : 'You (Notes) · No hashtag set'));
     body.append(el('div','',count+' '+(count === 1?'entry':'entries')),
       button('Media',()=>{dialog.close(); resetFilters(); filter('media');}),
       button('Documents',()=>{dialog.close(); resetFilters(); filter('documents');}),
       button('Pinned entries',()=>{dialog.close(); resetFilters(); filter('pinned');}),
-      button(s.id === 'inbox'?'Edit icon and hashtag':'Edit space',()=>editSpace(s)),
-      button(s.pinned?'Unpin space':'Pin space',()=>update({pinned:!s.pinned})));
+      button(s.id === 'inbox'?'Edit icon and hashtag':'Edit space',()=>editSpace(s)));
     if (s.id !== 'inbox') body.append(
+      button(s.pinned?'Unpin space':'Pin space',()=>update({pinned:!s.pinned})),
       button(s.archived?'Restore space':'Archive space',()=>update({archived:!s.archived})),
       button('Delete space',()=>confirmRemoval('Delete space?','Delete “'+s.name+'” and all '+count+' entries permanently?',
         {action:'delete-space',space_id:s.id,version:s.version,confirm:s.id}),'btn-ghost space-danger'));
@@ -770,6 +770,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
     timeline.classList.toggle('selecting',on);
     $('entry-count').textContent = picked.size ? picked.size+' selected' : 'Select entries';
     for (const id of ['entry-move','entry-copy','entry-delete']) $(id).disabled = !picked.size;
+    $('entry-forward').disabled = !picked.size || [...picked.values()].some(e=>!e.forwardKey);
     const download = $('entry-download');
     download.hidden = !files.length;
     download.textContent = files.length===1?'Download file':'Download '+files.length+' files (.zip)';
@@ -803,6 +804,30 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
       }});
   }
   $('entry-cancel').onclick = clearSelection;
+  function forwardEntries(one) {
+    const view=selection;
+    const entries=one ? [one] : [...picked.values()].sort((a,b)=>a.created_at-b.created_at || a.id.localeCompare(b.id));
+    if (!entries.length || entries.some(e=>!e.forwardKey || e.space_id!==selected)) return;
+    const preview=entries.map(e=>{
+      const text=e.kind==='checklist'
+        ? [e.text,...e.items.filter(i=>!i.checked).map(i=>'☐ '+i.text)].filter(Boolean).join('\n')
+        : e.kind==='text'||e.kind==='attachment' ? e.text : e.source?.text;
+      return [e.source?.file?.name,text].filter(Boolean).join('\n');
+    }).join('\n\n');
+    forward({space_id:selected,ids:entries.map(e=>e.id),revisions:entries.map(e=>e.forwardKey),preview,
+      more:one ? ()=>{
+        if (view===selection && visibleEntries.has(one.id)) {
+          pickEntry(visibleEntries.get(one.id));
+          timeline.querySelector('.picked .entry-check')?.focus({preventScroll:true});
+        }
+      } : null,
+      sent:ids=>{
+        if (one || view!==selection) return;
+        for (const e of entries) if (ids.includes(e.id) && picked.get(e.id)?.forwardKey===e.forwardKey) picked.delete(e.id);
+        if (!picked.size) clearSelection(); else syncSelection();
+      }});
+  }
+  $('entry-forward').onclick = ()=>forwardEntries();
   for (const action of ['move','copy','delete']) $('entry-'+action).onclick = ()=>chooseDestination(action);
   $('entry-download').onclick = ()=>{
     const files = selectedFiles();
@@ -853,6 +878,7 @@ window.archiveSpaces = function({isMobile, actions, toast, copy, openOriginal, p
       [e.pinned?'unpin':'pin',e.pinned?'Unpin':'Pin',()=>save({action:'update-entry',...ref,pinned:!e.pinned})],
       ['move','Move to Space',()=>chooseDestination('move',e),true],
       ['copy','Copy to Space',()=>chooseDestination('copy',e)],
+      e.forwardKey && ['forward','Forward',()=>forwardEntries(e)],
       ['link','Copy entry link',()=>copy(new URL(e.link,location.href).href,'Entry link copied')],
       ['select','Select multiple',()=>{
         pickEntry(e);

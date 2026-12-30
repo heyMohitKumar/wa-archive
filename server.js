@@ -21,8 +21,8 @@ import NodeCache from '@cacheable/node-cache';
 import {disconnectInfo,retryDelay} from './socket-retry.js';
 import {spaceSources} from './space-sources.js';
 import {spaceStorage,spaceReader} from './space-storage.js';
-import {migrateSpaces, installSpaces, validateSpaces} from './spaces.js';
-import {noteArrivals,noteRouter} from './space-routing.js';
+import {migrateSpaces, installSpaces, validateSpaces, spaceForwardContent} from './spaces.js';
+import {noteArrivals,noteRouter,noteLinks} from './space-routing.js';
 import {chatPrivacy,validateChatPrivacy} from './chat-private.js';
 import {installUnifiedSearch} from './unified-search.js';
 import {installUnifiedIndex,validateUnifiedIndex} from './search-index.js';
@@ -2446,6 +2446,7 @@ const live = createLiveChat({db,
 });
 
 const inbox=createInbox(db,emitSSE,()=>sseClients.size>0);
+const links=noteLinks(db,chat=>!!chat && normalizePnJid(activeSocket?.user?.id)===chat);
 const privateChats=chatPrivacy(db,emitSSE);
 installUnifiedIndex(db);
 const spaceFiles=spaceStorage({db,dir:DATA_DIR,tmp:MEDIA_TMP_DIR,outbox:MEDIA_OUTBOX_DIR,remote:RCLONE_REMOTE,
@@ -3205,7 +3206,7 @@ changes.install(app,{
 });
 inbox.install(app);
 privateChats.install(app);
-const spaceDetail=installSpaces(app,db,emitSSE,spaceSource,spaceFiles,openSpaceFile,MEDIA_TMP_DIR);
+const spaceDetail=installSpaces(app,db,emitSSE,spaceSource,spaceFiles,openSpaceFile,MEDIA_TMP_DIR,links);
 app.use(['/api/send-media','/api/send-text','/api/chats/start-number','/api/message-action'],(req,res,next)=>{outboundRequests++;res.once('close',()=>outboundRequests--);next();});
 
 app.get("/api/status", (req, res) => {
@@ -3451,6 +3452,8 @@ function decorateMessages(chatId, rows) {
   if (!decorated.length) return decorated;
   const contactIds = [];
   for (const m of decorated) {
+    const tag=links.missing(chatId,m);
+    if(tag)m.unassigned_tag=tag;
     if (m.msg_type === "contactMessage" || m.msg_type === "contactsArrayMessage") {
       contactIds.push(m.msg_id);
     }
@@ -4420,7 +4423,8 @@ async function ownSend(sock,jid,payload,options,commit){
     if(!accepted)throw Object.assign(Error('Delivery uncertain. Check WhatsApp before sending again.'),{statusCode:502});
     let archived=false;
     try{
-      if(!stmtCheckArchive.get(canon(jid),accepted.key.id))await processIncomingMessage(sock,accepted,false,true);
+      if(!stmtCheckArchive.get(canon(jid),accepted.key.id))
+        await processIncomingMessage(sock,accepted,false,true,false,false,!payload.contextInfo?.isForwarded);
       archived=!!stmtCheckArchive.get(canon(jid),accepted.key.id);
       phase(archived?'archived':'accepted');
     }catch{console.warn('[Accepted send] Local archive incomplete');}
@@ -4430,7 +4434,10 @@ async function ownSend(sock,jid,payload,options,commit){
   }finally{outboundClaims.delete(id);}
 }
 function sendTextAndArchive(sock,jid,payload,options={}){return ownSend(sock,jid,payload,options,async sent=>{
-  await processIncomingMessage(sock,sent,false,true);live.record(sent.key,2);scheduleQuickTranscriptFlush();return sent;
+  // An outgoing echo can omit contextInfo. Never route an explicit forward
+  // back into a Space when the selected destination is You (Notes).
+  await processIncomingMessage(sock,sent,false,true,false,false,!payload.contextInfo?.isForwarded);
+  live.record(sent.key,2);scheduleQuickTranscriptFlush();return sent;
 });}
 
 let quickTranscriptTimer = null;
@@ -4837,8 +4844,15 @@ async function forwardRecipient(destination) {
   return prepareOutboundPeer(sock,jid);
 }
 app.get('/api/forward-targets',(req,res)=>{
+  res.set('Cache-Control','no-store');
   const raw=String(req.query.q||'').trim();
   const q=raw.toLowerCase().slice(0,120);
+  if(req.query.scope==='chats'){
+    const rows=db.prepare(`SELECT chat_id AS id,display_name AS name,phone_number AS phone,is_group,incarnation
+      FROM chats WHERE instr(lower(display_name),?) OR instr(coalesce(phone_number,''),?)
+      ORDER BY last_message_ts DESC,display_name COLLATE NOCASE LIMIT 80`).all(q,q);
+    return res.json(rows);
+  }
   const rows=db.prepare(`WITH targets AS (
     SELECT chat_id AS id,display_name AS name,phone_number AS phone,is_group,last_message_ts AS recent FROM chats
     UNION ALL
@@ -4852,7 +4866,7 @@ app.get('/api/forward-targets',(req,res)=>{
   if (phone && !rows.some(row=>row.id===phone.slice(1)+'@s.whatsapp.net')) {
     rows.unshift({id:phone,phone,newNumber:true});
   }
-  res.set('Cache-Control','no-store').json(rows);
+  res.json(rows);
 });
 app.post('/api/forward', async(req,res)=>{
   if (!req.is('application/json') || req.get('X-Archive-Action')!=='forward') return res.sendStatus(403);
@@ -4869,44 +4883,108 @@ app.post('/api/forward', async(req,res)=>{
   finally {forwardBusy=false;}
 });
 
+async function forwardFile(opened,jid,{name,mime:type,category},caption,check,expected){
+  if (!opened) throw forwardError(404,'The archived file could not be opened.');
+  const temp=path.join(MEDIA_TMP_DIR,`forward_${crypto.randomUUID()}`);
+  try {
+    const hash=expected?.sha256 && crypto.createHash('sha256');
+    let size=0;
+    await pipeline(opened.stream,async function*(stream){
+      for await(const chunk of stream){
+        size+=chunk.length;
+        if(size>MAX_OUTBOUND_MEDIA_BYTES)throw forwardError(413,'File exceeds the 100 MB send limit.');
+        if(hash)hash.update(chunk);
+        yield chunk;
+      }
+    },fs.createWriteStream(temp,{flags:'wx',mode:0o600}));
+    if(!size || (expected && (size!==opened.size || (expected.size && size!==expected.size) ||
+        (hash && hash.digest('base64')!==expected.sha256))))throw forwardError(409,'Attachment incomplete or changed.');
+    check();
+    const result=await sendArchivedFile({targetJid:jid,tmpUploadFile:temp,origFileName:name,
+      mimeType:type||mime.lookup(name)||'application/octet-stream',caption,forwarded:true,
+      sendAs:({Documents:'document',Stickers:'sticker','Voice Notes':'voice'})[category]||'auto'});
+    return {ok:true,msg_id:result.msg_id,chat_id:result.chat_id};
+  } finally {opened.destroy();await fs.promises.rm(temp,{force:true}).catch(()=>{});}
+}
+async function forwardText(sock,jid,text){
+  const sent=await sendTextAndArchive(sock,jid,{text,linkPreview:null,contextInfo:{isForwarded:true,forwardingScore:1}});
+  return {ok:true,msg_id:sent.key.id,chat_id:jid};
+}
 async function forwardItem(row,jid){
   if(!eligibleForForward(row)) throw forwardError(409,'Message or archived attachment is no longer available.');
-  let temp,opened;
-  try {
-    const sock=connected();
-    if(!sock) throw forwardError(503,'WhatsApp is disconnected.');
-    if (!row.media_category) {
-      const sent=await sendTextAndArchive(sock,jid,{text:row.text_content,linkPreview:null,contextInfo:{isForwarded:true,forwardingScore:1}});
-      return {ok:true,msg_id:sent.key.id,chat_id:jid};
-    }
-    opened=await openMediaReadStream(row.media_rel_path);
-    if (!opened) throw forwardError(404,'The archived file could not be opened.');
-    temp=path.join(MEDIA_TMP_DIR,`forward_${crypto.randomUUID()}`);
-    await pipeline(opened.stream,async function*(stream){let size=0;for await(const chunk of stream){size+=chunk.length;if(size>MAX_OUTBOUND_MEDIA_BYTES) throw Object.assign(new Error('File exceeds the 100 MB send limit.'),{statusCode:413});yield chunk;} if(!size) throw new Error('The archive returned an empty file.');},fs.createWriteStream(temp,{flags:'wx',mode:0o600}));
-    const orig=extractRawFileName(row.raw_message);
-    // Avoid including the source chat/participant in the recipient's filename.
-    const name=path.basename(orig || `Attachment${path.extname(row.file_name||'')}`).replace(/[\x00-\x1f\x7f]/g,'_');
-    const result=await sendArchivedFile({targetJid:jid,tmpUploadFile:temp,origFileName:name,mimeType:row.mime_type||mime.lookup(name)||'application/octet-stream',caption:row.text_content||'',forwarded:true,sendAs:({Documents:'document',Stickers:'sticker','Voice Notes':'voice'})[row.media_category]||'auto'});
-    return {ok:true,msg_id:result.msg_id,chat_id:result.chat_id};
-  } finally {opened?.destroy();if(temp) await fs.promises.rm(temp,{force:true}).catch(()=>{});}
+  const sock=connected();
+  if(!sock) throw forwardError(503,'WhatsApp is disconnected.');
+  if(!row.media_category)return forwardText(sock,jid,row.text_content);
+  // Avoid including the source chat/participant in the recipient's filename.
+  const orig=extractRawFileName(row.raw_message);
+  const name=path.basename(orig || `Attachment${path.extname(row.file_name||'')}`).replace(/[\x00-\x1f\x7f]/g,'_');
+  return forwardFile(await openMediaReadStream(row.media_rel_path),jid,
+    {name,mime:row.mime_type,category:row.media_category},row.text_content||'',()=>{
+      if(connected()!==sock)throw forwardError(503,'WhatsApp reconnected. Check the destination.');
+    });
 }
 
 // The browser chooses one recipient once. Only one file is streamed at a time;
 // a lost HTTP response or status check must never resubmit a completed item.
 const forwardJobs=new Map();
 const jobState=j=>({state:j.state,total:j.ids.length,done:j.done,sent:j.ids.slice(0,j.done),error:j.error,recipientError:j.recipientError});
-app.post('/api/forward-batch',(req,res)=>{
-  if (!req.is('application/json') || req.get('X-Archive-Action')!=='forward')return res.sendStatus(403);
-  const {source,ids,destination,key}=req.body||{};const valid=x=>typeof x==='string' && x.length>0 && x.length<=180;
+const entryForForward=db.prepare('SELECT * FROM space_entries WHERE space_id=? AND id=?');
+function readForForward(space,id,revision){
+  const row=entryForForward.get(space,id);
+  const e=row && spaceDetail(row);
+  if(!e || !e.forwardKey || e.forwardKey!==revision)
+    throw forwardError(409,'An entry changed or is unavailable. Reopen the space and check your selection.');
+  return spaceForwardContent(e);
+}
+app.post('/api/forward-batch',(req,res)=>forwardBatch(req,res,false));
+app.post('/api/forward-space',(req,res)=>forwardBatch(req,res,true));
+function forwardBatch(req,res,space){
+  if (!req.is('application/json') || req.get('X-Archive-Action')!==(space?'forward-space':'forward'))return res.sendStatus(403);
+  const body=req.body||{};
+  const {ids,destination,key,revisions,incarnation}=body;
+  const source=space?body.space_id:body.source;
+  const valid=x=>typeof x==='string' && x.length>0 && x.length<=180;
   if(!valid(source)||!valid(destination)||typeof key!=='string'||!/^[0-9a-f]{32}$/.test(key)||!Array.isArray(ids)||!ids.length||ids.length>50||!ids.every(valid)||new Set(ids).size!==ids.length)return res.status(400).json({error:'Choose 1–50 distinct messages and a recipient.'});
+  if(space && (Object.keys(body).some(k=>!['space_id','ids','destination','key','revisions','incarnation'].includes(k)) ||
+    !valid(incarnation)||!Array.isArray(revisions)||revisions.length!==ids.length||
+    !revisions.every(v=>typeof v==='string' && /^[a-f0-9]{64}$/.test(v))))
+    return res.status(400).json({error:'Select current entries and one WhatsApp conversation.'});
   for(const [k,j] of forwardJobs)if(j.state!=='sending' && Date.now()-j.updated>1800000)forwardJobs.delete(k);
-  const signature=JSON.stringify([source,destination,ids]);const previous=forwardJobs.get(key);
-  if(previous)return previous.signature===signature?res.json(jobState(previous)):res.sendStatus(409);
+  const signature=JSON.stringify(space?['space',source,destination,incarnation,ids,revisions]:[source,destination,ids]);
+  const previous=forwardJobs.get(key);
+  if(previous)return previous.signature===signature?res.json(jobState(previous)):res.status(409).json({error:'Forward request already used.'});
   if(forwardBusy)return res.status(429).json({error:'Another forward is in progress. Try again shortly.'});
-  if(!activeSocket||waConnectionStatus.state!=='open')return res.status(503).json({error:'WhatsApp is disconnected.'});
-  const rows=db.prepare('SELECT msg_id,text_content,media_category,media_status,media_rel_path FROM messages WHERE chat_id=? AND msg_id IN (SELECT value FROM json_each(?)) ORDER BY timestamp,rowid').all(source,JSON.stringify(ids));
-  if(rows.length!==ids.length||!rows.every(eligibleForForward))return res.status(409).json({error:'Selection contains missing messages or unavailable attachments. Nothing was forwarded.'});
-  const j={ids:rows.map(r=>r.msg_id),done:0,state:'sending',signature,updated:Date.now()};
+  const sock=connected();
+  if(!sock)return res.status(503).json({error:'WhatsApp is disconnected.'});
+  let ordered,send;
+  if(space){
+    const current=()=>connected()===sock && stmtGetChat.get(destination)?.incarnation===incarnation;
+    if(!current())return res.status(409).json({error:'Recipient changed. Choose the chat or group again.'});
+    const revision=new Map(ids.map((id,i)=>[id,revisions[i]]));
+    ordered=db.prepare(`SELECT id FROM space_entries WHERE space_id=? AND id IN (SELECT value FROM json_each(?))
+      ORDER BY created_at,id`).pluck().all(source,JSON.stringify(ids));
+    const read=id=>readForForward(source,id,revision.get(id));
+    try{
+      if(ordered.length!==ids.length)throw forwardError(409,'Missing entry.');
+      ordered.forEach(read);
+    }catch{return res.status(409).json({error:'An entry changed or is unavailable. Nothing was forwarded.'});}
+    send=async(id,jid)=>{
+      const check=()=>{
+        if(!current() || jid!==canon(destination))throw forwardError(409,'Connection or recipient changed.');
+        return read(id);
+      };
+      const {text,file}=check();
+      if(!file)return forwardText(sock,jid,text);
+      const expected=spaceSource.fileChecks(id);
+      return forwardFile(await openSpaceFile(id),jid,file,text,check,expected);
+    };
+  }else{
+    const rows=db.prepare('SELECT msg_id,text_content,media_category,media_status,media_rel_path FROM messages WHERE chat_id=? AND msg_id IN (SELECT value FROM json_each(?)) ORDER BY timestamp,rowid').all(source,JSON.stringify(ids));
+    if(rows.length!==ids.length||!rows.every(eligibleForForward))return res.status(409).json({error:'Selection contains missing messages or unavailable attachments. Nothing was forwarded.'});
+    ordered=rows.map(r=>r.msg_id);
+    send=(id,jid)=>forwardItem(forwardRow.get(source,id),jid);
+  }
+  const j={ids:ordered,done:0,state:'sending',signature,updated:Date.now()};
   if(forwardJobs.size>=32)forwardJobs.delete(forwardJobs.keys().next().value);
   forwardJobs.set(key,j);forwardBusy=true;res.status(202).json(jobState(j));
   (async()=>{try{
@@ -4914,14 +4992,14 @@ app.post('/api/forward-batch',(req,res)=>{
       try { jid=await forwardRecipient(destination); }
       catch(err) { j.recipientError=true; throw err; }
       for(const id of j.ids){
-        await operations.run({key:`${key}:${j.done}`},()=>forwardItem(forwardRow.get(source,id),jid));
+        await operations.run({key:`${key}:${j.done}`},()=>send(id,jid));
         j.done++;
       }
       j.state='complete';
     }
-    catch(e){j.state='stopped';j.error=e.message||'Forward failed.';}
+    catch(e){j.state='stopped';j.error=space&&!e.statusCode?'Forward failed. Check the entry and connection.':e.message||'Forward failed.';}
     finally{j.updated=Date.now();forwardBusy=false;}})();
-});
+}
 app.get('/api/forward-batch/:key',(req,res)=>{
   res.set('Cache-Control','no-store');const j=forwardJobs.get(req.params.key);return j?res.json(jobState(j)):res.sendStatus(404);
 });

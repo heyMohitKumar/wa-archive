@@ -1,5 +1,5 @@
-// Shared conversation actions. Only the separately bound WhatsApp menu can
-// invoke a WhatsApp action. This picker writes exclusively to the private API.
+// Shared action menus. The Space destination picker writes only to the
+// private API. WhatsApp forwarding has its own recipient dialog.
 window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   const $ = id=>document.getElementById(id);
   const menu = $('item-actions'), rows = menu.firstElementChild, picker = $('destination-dialog');
@@ -44,7 +44,8 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   };
 
   let anchor, point, popPending = false, session, busy = false;
-  const opened = ()=>menu.open || picker.open;
+  const forward = $('forward-dialog');
+  const opened = ()=>menu.open || picker.open || forward.open;
   // A menu and its picker share one history entry. Consume only our own
   // dismissal, leaving the conversation's mobile Back target in place.
   function mark() {
@@ -77,6 +78,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   function dismiss() {
     if (busy) return;
     if (menu.open) return closeMenu();
+    if (forward.open) return forward.close();
     if (!picker.open) return;
     if (session.creating) return creating(false);
     const done = session.jobs?.some(j=>j.saved) ? session.done : null;
@@ -90,6 +92,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     done?.();
     finishHistory();
   }
+  forward.addEventListener('close',finishHistory);
   function back() {
     if (popPending) {
       popPending = false;
@@ -129,7 +132,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   }
 
   function position() {
-    if (!opened()) return;
+    if (!menu.open && !picker.open) return;
     const vv = window.visualViewport;
     const left = vv?.offsetLeft || 0, top = vv?.offsetTop || 0;
     const width = vv?.width || innerWidth, height = vv?.height || innerHeight;
@@ -254,22 +257,24 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   const list = $('destination-list'), archived = $('destination-archived'), feedback = $('destination-feedback');
   const independent = $('destination-copy'), note = $('destination-note'), form = $('destination-create');
   const submit = $('destination-confirm'), cancel = $('destination-cancel'), close = $('destination-close');
-  const name = $('destination-name'), icon = $('destination-icon');
+  const name = $('destination-name'), icon = $('destination-icon'), hashtag = $('destination-hashtag');
   const verbs = {save:'Save',copy:'Copy',move:'Move',delete:'Delete'};
   let filterTimer;
 
   function update() {
     const {operation,choices,creating,jobs} = session, count = choices.size;
-    const deleting = operation === 'delete';
-    title.textContent = creating ? 'New space' : deleting ? 'Delete permanently?' : verbs[operation]+' to Space';
+    const deleting = operation === 'delete', routing = operation === 'route';
+    title.textContent = creating ? 'New space' : routing ? 'Link hashtag' : deleting ? 'Delete permanently?' : verbs[operation]+' to Space';
+    hashtag.hidden = routing;
+    archived.closest('label').hidden = routing;
     $('destination-picker').hidden = !!(deleting || creating || jobs);
     form.hidden = !creating;
     cancel.textContent = jobs ? 'Close' : 'Cancel';
     submit.classList.toggle('destructive',deleting);
     submit.textContent = jobs ? 'Retry failed' : creating ? 'Create space' : deleting ? 'Delete permanently'
-      : verbs[operation]+' to '+count+(count===1?' space':' spaces');
+      : routing ? 'Link and save' : verbs[operation]+' to '+count+(count===1?' space':' spaces');
     submit.disabled = busy || (!jobs && !deleting && (creating ? !name.value.trim() : !count || (operation==='move' && count!==1)));
-    close.disabled = cancel.disabled = name.disabled = icon.disabled = busy;
+    close.disabled = cancel.disabled = name.disabled = icon.disabled = hashtag.disabled = busy;
     position();
   }
   function status(message) {
@@ -277,14 +282,14 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     feedback.hidden = !message;
   }
   function choose(space,yes) {
-    if (session.operation === 'move') session.choices.clear();
+    if (session.operation === 'move' || session.operation === 'route') session.choices.clear();
     if (yes) session.choices.set(space.id,space);
     else session.choices.delete(space.id);
     update();
   }
   function option(space) {
     const row = node('label','destination-row'), box = node('input');
-    box.type = session.operation === 'move' ? 'radio' : 'checkbox';
+    box.type = session.operation === 'move' || session.operation === 'route' ? 'radio' : 'checkbox';
     box.name = 'destination';
     box.value = space.id;
     box.checked = session.choices.has(space.id);
@@ -303,6 +308,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     const request = ++s.request;
     const exclude = s.operation === 'move' ? s.source.space_id : '';
     const params = new URLSearchParams({q:query.value,archived:archived.checked?'1':'0',exclude,offset});
+    if (s.operation==='route') params.set('unassigned','1');
     const current = ()=>session === s && s.request === request && !s.jobs;
     list.setAttribute('aria-busy','true');
     try {
@@ -322,7 +328,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
         list.append(more);
       }
       const inbox = [...seen].indexOf('inbox');
-      $('destination-inbox').hidden = exclude==='inbox' || (inbox>=0 && inbox<4) || !!query.value;
+      $('destination-inbox').hidden = s.operation==='route' || exclude==='inbox' || (inbox>=0 && inbox<4) || !!query.value;
     } catch {
       if (!current()) return;
       const retry = node('button','btn-ghost','Could not load spaces. Retry');
@@ -348,6 +354,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     if (!form.reportValidity() || !name.value.trim()) return;
     const s = session;
     const body = {action:'create-space',name:name.value.trim(),icon:icon.value.trim()};
+    if (!hashtag.hidden && hashtag.value.trim()) body.hashtag=hashtag.value.trim();
     const signature = JSON.stringify(body);
     if (s.create?.signature !== signature) s.create = {key:operation(),signature};
     busy = true;
@@ -368,6 +375,10 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   }
 
   function plan(s) {
+    if (s.operation==='route') {
+      const [space]=s.choices.values();
+      return [{key:operation(),space,body:{action:'link-hashtag',space_id:space.id,...s.source}}];
+    }
     const batch=part=>({action:'batch',operation:part.operation,...part.source,items:part.items});
     if (s.operation === 'delete') return [{key:operation(),body:{...batch(s),confirm:s.source.space_id}}];
     // A selection in All Pins can span several conversations and spaces.
@@ -400,8 +411,9 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
       status('Working… '+(index+1)+' of '+s.jobs.length);
       const prefix = job.space ? job.space.name+' · ' : '';
       try {
-        const {results} = await post(job.body,job.key);
+        const {results,id} = await post(job.body,job.key);
         job.complete = true;
+        if (s.operation==='route') { job.saved=!!id; continue; }
         for (const [i,r] of results.entries()) {
           if (r.id) {
             job.saved = true;
@@ -427,7 +439,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     }
     const first = s.jobs[0].space;
     dismiss();
-    const verb = {save:'Saved',copy:'Copied',move:'Moved',delete:'Deleted'}[s.operation];
+    const verb = {save:'Saved',copy:'Copied',move:'Moved',delete:'Deleted',route:'Hashtag linked'}[s.operation];
     const where = first ? ' to '+(s.choices.size===1 ? first.name : s.choices.size+' spaces') : '';
     toast(verb+where+(s.pending?' · Copy pending':''),first ? ()=>openSpace(first.id) : null);
   }
@@ -435,7 +447,8 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     if (opened() || !items.length) return;
     session = {operation,items,source,group,labels,done,parts,choices:new Map(),request:0};
     const count = items.length, saving = operation === 'save', deleting = operation === 'delete';
-    preview.textContent = deleting ? 'Permanently delete '+count+(count===1?' entry':' entries')+' from “'+spaceName+'”? This cannot be undone.'
+    preview.textContent = operation==='route' ? `Choose a space without a hashtag. Save this message there once and automatically save future notes starting with ${source.hashtag}.`
+      : deleting ? 'Permanently delete '+count+(count===1?' entry':' entries')+' from “'+spaceName+'”? This cannot be undone.'
       : count === 1 ? labels[0]?.slice(0,140) || (saving?'Message':'Entry')
       : parts ? count+' selected items'+(saving && parts.some(p=>p.operation==='copy')?' · Notes apply to messages only. Space entries are copied.':'')
       : count+(saving?' messages':' entries');
@@ -472,5 +485,5 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
   name.oninput = update;
   close.onclick = cancel.onclick = dismiss;
   submit.onclick = commit;
-  return {bind,pick,back,opened,api,post,operation};
+  return {bind,pick,back,opened,api,post,operation,mark};
 };

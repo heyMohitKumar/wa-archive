@@ -77,6 +77,7 @@
   const liveUI = window.archiveConversation({state,isMobile,actions,toast:showToast,onCanonical:adoptChat,
     onDelete:rows=>archiveUI.removeMessages(rows),onReceiptUpdate:refreshOpenMessageInfo});
   const spacesUI = window.archiveSpaces({isMobile,actions,highlightMatches,backToResults,toast:showToast,copy:copyToClipboard,
+    forward:liveUI.forwardSpace,
     openOriginal:async (origin,current)=>{
       const chat=await byId(origin.chat_id);
       if (!current()) return;
@@ -1464,6 +1465,7 @@
             ${attHtml}
             ${contactHtml}
             ${textHtml}
+            ${m.unassigned_tag ? `<button type="button" class="space-view note-link" data-link-note="${escapeHtml(m.msg_id)}">Link ${escapeHtml(m.unassigned_tag)} to a Space</button>` : ''}
             ${changeLabel(m)}
             <div class="msg-footer">
               ${state.chatCategory !== "All" ? `<button type="button" class="msg-copy-btn ${state.chatCategory==='Pinned'?'pin-context':''}" data-context="${escapeHtml(m.msg_id)}">View in chat</button>` : ""}
@@ -3342,6 +3344,15 @@
         return;
       }
 
+      const linkNote = e.target.closest('[data-link-note]');
+      if (linkNote) {
+        const chat=state.activeChat;
+        const m=state.messages.find(m=>m.chat_id===chat?.chat_id && m.msg_id===linkNote.dataset.linkNote);
+        if (m?.unassigned_tag) actions.pick({operation:'route',items:[{id:m.msg_id}],
+          source:{chat_id:m.chat_id,incarnation:chat.incarnation,msg_id:m.msg_id,hashtag:m.unassigned_tag},
+          done:()=>refreshNoteLinks()});
+        return;
+      }
       const contactChatBtn = e.target.closest("[data-contact-chat]");
       if (contactChatBtn) {
         openNewMessageModal();
@@ -4105,6 +4116,14 @@
     await selectChat(chat);
   }
   let deltaChat='', deltaIds=new Set(),fullDelta=false,deltaBusy=false,deltaTimer=null,eraseVersion=0,openRequest=0;
+  function refreshNoteLinks(){
+    resetPages();
+    if(state.primaryMode!=='chats'||!state.activeChat)return;
+    for(const m of state.messages)if(m.unassigned_tag){
+      deltaChat=m.chat_id;deltaIds.add(m.msg_id);
+    }
+    scheduleDeltas();
+  }
   function scheduleDeltas(){if(deltaTimer||deltaBusy||timelineRequests||(!deltaIds.size&&!fullDelta))return;deltaTimer=setTimeout(drainDeltas,0);}
   async function drainDeltas(){deltaTimer=null;if(timelineRequests||deltaBusy)return;const id=deltaChat,ids=[...deltaIds],full=fullDelta;deltaIds.clear();fullDelta=false;if(!id||state.activeChat?.chat_id!==id)return;
     if(full || ids.length>40){if(!state.viewingHistoricalSlice)await loadMessages({isLiveRefresh:true});return;}
@@ -4199,7 +4218,10 @@
           spacesUI.changed();
           search.changed();
           if (state.advSearchOpen) search.options();
-          if (payload.type==='spaces_changed') return;
+          if (payload.type==='spaces_changed') {
+            if(payload.hashtags)refreshNoteLinks();
+            return;
+          }
         }
         if(payload.type==='inbox_delta')spacesUI.sourcesChanged(payload.items.map(d=>d.row.chat_id));
         if(payload.type==='inbox_receipt'){

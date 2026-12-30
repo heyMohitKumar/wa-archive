@@ -152,6 +152,12 @@ export function spaceSources(db, files, expected) {
     const s = origin.get(id);
     return {info,row:read.get(s.chat,s.instance,s.message)};
   }
+  function fileChecks(id) {
+    const item = file(id);
+    if (!item) throw Error('Attachment unavailable');
+    if (item.asset) return {size:item.asset.size,sha256:item.asset.sha256};
+    return expected(item.row.raw_message);
+  }
   function retry(id,check) {
     const a = owned.get(id);
     check(a && ['capture','upload'].includes(a.stage),409,'No pending copy');
@@ -168,6 +174,6 @@ export function spaceSources(db, files, expected) {
     }
     return false;
   }
-  return {save,copy,detail,capture,file,retry,merge,holds,
+  return {save,copy,detail,capture,file,fileChecks,retry,merge,holds,
     upload:(entry,meta,asset)=>insert.run(entry,null,null,null,JSON.stringify(meta),asset,null)};
 }

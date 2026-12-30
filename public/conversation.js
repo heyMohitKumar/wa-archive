@@ -270,7 +270,7 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
     else toast('Select up to 50 items per action.');
     syncSelection();}
   function beginSelection(id){
-    if(busy){picker.showModal();return;}
+    if(busy){actions.mark();picker.showModal();return;}
     selectionChat=state.activeChat?.chat_id||'';
     tools.open=false;
     if(id&&!selected.has(id))pick(id);else syncSelection();
@@ -313,42 +313,62 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
     if(!source)return;
     queryTimer=setTimeout(async()=>{if(!source||version!==queryVersion)return;try{
       const srcChat=source.chat;
-      const r=await fetch('/api/forward-targets?'+new URLSearchParams({q:query,source:srcChat}));if(!r.ok)throw Error();const rows=await r.json();if(!source||version!==queryVersion)return;
+      const params=new URLSearchParams(source.space_id ? {q:query,scope:'chats'} : {q:query,source:srcChat});
+      const r=await fetch('/api/forward-targets?'+params);if(!r.ok)throw Error();const rows=await r.json();if(!source||version!==queryVersion)return;
       for(const c of rows){
         const same=c.id===srcChat?' (Current chat)':'';
         const text=c.newNumber?`Verify & forward to ${c.phone}`:`${c.is_group?'Group: ':''}${c.name}${c.phone?' · '+c.phone:''}${same}`;
-        sel.add(new Option(text,c.id));
+        const option=new Option(text,c.id);
+        if(source.space_id)option.dataset.incarnation=c.incarnation;
+        sel.add(option);
       }
       sel.selectedIndex=-1;
-      $('forward-note').textContent=rows[0]?.newNumber?'Choose the number above. WhatsApp will verify it before forwarding.':
+      $('forward-note').textContent=source.space_id ? (sel.length?'Choose a WhatsApp chat or group.':'No matching chat or group.') :
+        rows[0]?.newNumber?'Choose the number above. WhatsApp will verify it before forwarding.':
         /^[+\d(]/.test(query)&&!rows.some(c=>c.phone?.replace(/\D/g,'')===query.replace(/\D/g,''))?
         'For a new number, enter 10 Indian mobile digits or start with + and the country code.':
         sel.length?'Choose a chat or search your contacts.':'No matching recipient.';
     }catch{if(version===queryVersion)$('forward-note').textContent='Could not load recipients. Try searching again.';}},query?150:0);
   }
-  function openPicker(chatId,ids){if(busy){if(!picker.open)picker.showModal();return;}
-    source={chat:chatId,ids}; const n=ids.length;
-    $('forward-heading').textContent=n===1?'Forward message':`Forward ${n} items`;
-    $('forward-preview').textContent=n===1 ? selected.get(ids[0])?.label||(()=>{const m=state.messages.find(x=>x.msg_id===ids[0]);return (m?.file_name||m?.text_content||'Message').slice(0,180);})() : `${n} messages and attachments will be sent in their original order.`;
+  function openPicker(chatId,ids,space){if(busy){if(!picker.open){actions.mark();picker.showModal();}return;}
+    source=space||{chat:chatId,ids}; const n=ids.length;
+    $('forward-heading').textContent=space?'Forward to WhatsApp':n===1?'Forward message':`Forward ${n} items`;
+    $('forward-preview').textContent=space ? space.preview : n===1 ? selected.get(ids[0])?.label||(()=>{const m=state.messages.find(x=>x.msg_id===ids[0]);return (m?.file_name||m?.text_content||'Message').slice(0,180);})() : `${n} messages and attachments will be sent in their original order.`;
+    $('forward-preview').scrollTop=0;
+    $('forward-privacy').hidden=!space;
+    $('forward-more').hidden=!!space&&!space.more;
+    $('forward-more').textContent=space?'Select more entries':'Select more messages';
+    picker.querySelector('[for="forward-filter"]').textContent=space?'Find a chat or group':'Find a chat or enter a new number';
+    $('forward-filter').placeholder=space?'Name or phone number':'Name, 10-digit mobile or +country code';
     $('forward-submit').textContent=n===1?'Forward':`Forward ${n} items`;
-    $('forward-filter').value='';$('forward-more').disabled=false;choices();picker.showModal();$('forward-filter').focus();refresh();}
+    $('forward-filter').value='';$('forward-more').disabled=false;choices();actions.mark();picker.showModal();
+    (space&&isMobile()?$('forward-close'):$('forward-filter')).focus();
+    if(!space)refresh();}
+  function forwardSpace(space){openPicker(null,space.ids,space);}
   function forward(id){const m=state.messages.find(x=>x.msg_id===id);if(forwardable(m)&&state.activeChat?.chat_id===m.chat_id)openPicker(m.chat_id,[id]);}
-  $('forward-more').onclick=()=>{if(!source||busy)return;picker.close();beginSelection();for(const id of source.ids)if(!selected.has(id))pick(id);};
+  $('forward-more').onclick=()=>{if(!source||busy)return;picker.close();if(source.space_id)return source.more?.();beginSelection();for(const id of source.ids)if(!selected.has(id))pick(id);};
   $('forward-filter').oninput=choices;$('forward-to').onchange=()=>{const sel=$('forward-to');$('forward-submit').disabled=!sel.value;$('forward-note').textContent=sel.value?'Recipient: '+sel.selectedOptions[0].textContent:'Choose a conversation.';};
   $('forward-close').onclick=()=>picker.close();
+  picker.addEventListener('close',()=>{
+    if(!picker.open&&!busy){
+      queryVersion++;source=null;
+      $('forward-preview').textContent='';
+    }
+  });
   function lockPicker(locked){busy=locked;for(const el of picker.querySelectorAll('input,select,#forward-submit,#forward-more'))el.disabled=locked;syncSelection();}
   function finishJob(j){
     clearTimeout(watchTimer);watchTimer=null;
     if(source?.chat===selectionChat)for(const id of j.sent||[])selected.delete(id);
+    if(source?.space_id)source.sent(j.sent||[]);
     ticket='';sessionStorage.removeItem('wa.forwardTicket');lockPicker(false);
     if(j.recipientError && source && j.done===0){
       $('forward-note').textContent=j.error;
-      if(!picker.open)picker.showModal();
+      if(!picker.open){actions.mark();picker.showModal();}
       $('forward-filter').focus();
       $('forward-filter').select();
       return;
     }
-    if(j.state==='complete'){if(!selected.size)clearSelection();picker.close();toast(`Forwarded ${j.done} of ${j.total}.`);}
+    if(j.state==='complete'){if(!source?.space_id&&!selected.size)clearSelection();picker.close();toast(`Forwarded ${j.done} of ${j.total}.`);}
     else{const msg=`${j.done} of ${j.total} forwarded. ${j.error||'Job status unavailable.'} Check the destination before sending again.`;
       $('forward-note').textContent=msg; if(!picker.open)toast(msg);}
     source=null;$('forward-submit').disabled=true;$('forward-more').disabled=true;
@@ -364,8 +384,11 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   $('forward-form').onsubmit=async e=>{e.preventDefault();const destination=$('forward-to').value;if(!source||!destination||busy)return;
     lockPicker(true);ticket=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');sessionStorage.setItem('wa.forwardTicket',ticket);
     $('forward-note').textContent=destination.startsWith('+')?'Verifying number on WhatsApp…':`Forwarding ${source.ids.length}…`;
-    try{const r=await fetch('/api/forward-batch',{method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':'forward'},body:JSON.stringify({source:source.chat,ids:source.ids,destination,key:ticket})});
-      if(!r.ok && r.status<500){const data=await r.json();ticket='';sessionStorage.removeItem('wa.forwardTicket');lockPicker(false);$('forward-note').textContent=data.error||'Selection was not accepted.';return;}
+    const space=!!source.space_id;
+    const body=space?{space_id:source.space_id,ids:source.ids,revisions:source.revisions,destination,
+      incarnation:$('forward-to').selectedOptions[0].dataset.incarnation,key:ticket}:{source:source.chat,ids:source.ids,destination,key:ticket};
+    try{const r=await fetch(space?'/api/forward-space':'/api/forward-batch',{method:'POST',headers:{'Content-Type':'application/json','X-Archive-Action':space?'forward-space':'forward'},body:JSON.stringify(body)});
+      if(!r.ok && (r.status<500 || r.status===503)){const data=await r.json();ticket='';sessionStorage.removeItem('wa.forwardTicket');lockPicker(false);$('forward-note').textContent=data.error||'Selection was not accepted.';return;}
     }catch{/* Delivery may have started: query by ticket rather than repeating POST. */}
     await watch();};
   ticket=sessionStorage.getItem('wa.forwardTicket')||'';if(ticket){lockPicker(true);watch();}
@@ -378,5 +401,5 @@ window.archiveConversation = function({state,isMobile,toast,onCanonical,onReceip
   }}
   function remap(old,id){if(selectionChat===old)selectionChat=id;if(source?.chat===old)source.chat=id;if(typingChat===old)typingChat=id;if(chat===old)chat=id;hotPresence.delete(old);refresh(true);}
   function forget(id){hotPresence.delete(id);if(source?.chat===id||$('forward-to').value===id){picker.close();source=null;queryVersion++;}if(selectionChat===id)clearSelection();if(chat===id){refresh(false,true);hotPresence.delete(id);}}
-  return {tick,receive,forward,forwardable,savable,saveMessages,beginSelection,syncSelection,clearSelection,removed,refresh,paintPresence,scheduleReads,reconcileRow,remap,forget,disconnect(){seq++;token='';chat='';ready=false;people=[];hotPresence.clear();paintPresence();}};
+  return {tick,receive,forward,forwardSpace,forwardable,savable,saveMessages,beginSelection,syncSelection,clearSelection,removed,refresh,paintPresence,scheduleReads,reconcileRow,remap,forget,disconnect(){seq++;token='';chat='';ready=false;people=[];hotPresence.clear();paintPresence();}};
 };

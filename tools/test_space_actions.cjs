@@ -106,6 +106,13 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
 
     await front(desktop);
     await visible(entry(directRef)+' .space-view');
+    await click('#space-info');
+    const spaceControls="[...document.querySelectorAll('#space-dialog button')].map(b=>b.textContent)";
+    assert(!(await evaluate(spaceControls)).some(text=>/^(Unpin|Pin) space$/.test(text)));
+    assert((await evaluate(spaceControls)).includes('Pinned entries'));
+    await click('#space-dialog [aria-label="Close"]');
+    await closed();
+    console.log('PASS Inbox keeps pinned entries and omits space pin controls');
     await click(entry(directRef)+' .space-view');
     await visible(dots('own'));
     await delay(340);
@@ -274,10 +281,12 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await click('#destination-new');
     await value('#destination-name','Review');
     await value('#destination-icon','R');
+    await value('#destination-hashtag','#Trial');
     await evaluate(element('#destination-name')+'.focus()');
     await key('Enter');
     await wait(element(confirm)+".innerText==='Save to 3 spaces' && !"+element(confirm)+'.disabled');
     const review = db.prepare("SELECT id FROM spaces WHERE name='Review'").pluck().get();
+    assert.equal(db.prepare('SELECT hashtag FROM spaces WHERE id=?').pluck().get(review),'#trial');
     await visible(option(review));
     assert(await evaluate(element(option(review))+'.checked'));
     assert(await evaluate(element('#destination-copy')+'.checked'));
@@ -319,13 +328,32 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await click('#space-reply button');
     await click(more(source));
     await fits(menu);
-    assert.deepEqual(await names(),['Reply','Copy text','Pin','Move to Space','Copy to Space','Copy entry link',
+    assert.deepEqual(await names(),['Reply','Copy text','Pin','Move to Space','Copy to Space','Forward','Copy entry link',
       'Select multiple','Edit note','Delete permanently']);
-    await click(action('select'));
+    await click(action('forward'));
+    await visible('#forward-dialog');
+    await wait(element('#forward-to')+'.options.length>=2');
+    assert.equal(await text('#forward-heading'),'Forward to WhatsApp');
+    assert.equal(await text('#forward-preview'),'Review the two numbers');
+    assert.equal(await evaluate(element('#forward-to')+'.selectedIndex'),-1);
+    assert(await evaluate(element('#forward-submit')+'.disabled'));
+    await value('#forward-filter','Discussion');
+    await wait(element('#forward-to')+'.options.length===1');
+    assert(await evaluate(element('#forward-to')+'.options[0].textContent.includes("Group: Discussion")'));
+    await click('#forward-more');
+    await closed();
     assert(await evaluate('document.activeElement.matches(".entry-check")'));
     await click(entry(other)+' .entry-check');
     assert.equal(await text('#entry-count'),'2 selected');
     assert(!await evaluate(element('#forward-selection')+'.getClientRects().length'));
+    await click('#entry-forward');
+    await wait(element('#forward-to')+'.options.length>=2');
+    assert.equal(await text('#forward-submit'),'Forward 2 items');
+    await fits('#forward-dialog');
+    await click('#forward-close');
+    await closed();
+    assert.equal(await text('#entry-count'),'2 selected');
+    console.log('PASS Space forwarding preview, explicit group recipient, select more and cancel without sending');
     await click('#entry-copy');
     await visible(option(review));
     assert.equal(await evaluate(element(option(review))+'.type'),'checkbox');
@@ -457,6 +485,14 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await tap(entry(other)+' .entry-check');
     assert.equal(await text('#entry-count'),'2 selected');
     await fits('#entry-selection');
+    await tap('#entry-forward');
+    await visible('#forward-dialog');
+    await fits('#forward-dialog');
+    assert(!await evaluate(element('#forward-preview')+'.textContent.includes("Plan for Friday")'));
+    await evaluate('history.back()');
+    await closed();
+    assert.equal(await text('#entry-count'),'2 selected');
+    console.log('PASS mobile Space forwarding fits at 320px and leaves the selection intact on cancel');
     await tap('#entry-move');
     await visible(option(alpha));
     assert(!await evaluate(element(option(review))));
@@ -560,7 +596,8 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     }
     await open('Review');
     const report = groupEntries(review)[1];
-    await visible(entry(report.id)+' .space-filename');
+    // Capture is asynchronous. The filename appears before its bytes are ready.
+    await visible(entry(report.id)+' a.space-filename[href]');
     const download = async id=>{
       const r=await fetch(url+'/api/spaces/files/'+id);
       assert.equal(r.status,200);
@@ -599,9 +636,44 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await click('#entry-cancel');
     console.log('PASS K mandatory group copies, per-item failures, two destinations, safe retry, original order, retained PDF and ZIP');
 
+    // Capture only the explicit handoff. No browser write reaches the socket.
+    await evaluate(`(()=>{
+      const raw=window.fetch;
+      window.fetch=async(p,o)=>{
+        if (p==='/api/forward-space') {
+          window.forwardAttempt={body:JSON.parse(o.body),action:o.headers['X-Archive-Action']};
+          return Response.json({state:'sending'},{status:202});
+        }
+        if (window.forwardAttempt && p==='/api/forward-batch/'+window.forwardAttempt.body.key) {
+          window.fetch=raw;
+          return Response.json({state:'complete',sent:window.forwardAttempt.body.ids,total:1,done:1});
+        }
+        return raw(p,o);
+      };
+    })()`);
+    await click(more(report.id));
+    await click(action('forward'));
+    await wait(element('#forward-to')+'.options.length>=2');
+    assert.equal(await text('#forward-preview'),'report.pdf\nReport');
+    await evaluate(`(()=>{const sel=document.querySelector('#forward-to');sel.value=${JSON.stringify(direct)};sel.dispatchEvent(new Event('change'))})()`);
+    assert(!await evaluate(element('#forward-submit')+'.disabled'));
+    await click('#forward-submit');
+    await closed();
+    const attempt=await evaluate('window.forwardAttempt');
+    assert.equal(attempt.action,'forward-space');
+    assert.equal(attempt.body.destination,direct);
+    assert.equal(attempt.body.incarnation,directID);
+    assert.equal(attempt.body.space_id,review);
+    assert.deepEqual(attempt.body.ids,[report.id]);
+    assert.match(attempt.body.revisions[0],/^[a-f0-9]{64}$/);
+    assert.deepEqual(Object.keys(attempt.body).sort(),['destination','ids','incarnation','key','revisions','space_id']);
+    assert.equal(await evaluate("sessionStorage.getItem('wa.forwardTicket')"),null);
+    console.log('PASS confirmed Space attachment forward passes only selected identities and revision to the simulated sender');
+
     const tag = '#space-dialog [aria-label="Hashtag (optional)"]';
     const editTag = async()=>{
       await click('#space-info');
+      assert((await evaluate(spaceControls)).includes('Pin space'));
       await evaluate("[...document.querySelectorAll('#space-dialog button')].find(b=>b.textContent==='Edit space').click()");
       await visible(tag);
     };
@@ -623,6 +695,8 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     console.log('PASS G Space Info rejects archived case collision, stores Hindi tag without renaming and disables routing');
     await front(phone);
     await call('Page.navigate',{url:url+'/'});
+    // The tab button exists before the deferred application scripts bind it.
+    await visible('.chat-item[data-chat-id="'+direct+'"]');
     await click('#tab-mode-groups');
     await click('.chat-item[data-chat-id="'+group+'"]');
     await visible(dots('summary'));
@@ -653,5 +727,59 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await visible(dots('draft'));
     assert.equal(await evaluate(element('#composer-input')+'.value'),'Draft survives deletion');
     console.log('PASS group deletion syncs to a second tab, clears the unavailable reply and keeps the draft');
+
+    // Simulate the self-chat timeline marker; faults.py tests its creation
+    // and the routing transaction with the real server and fake account.
+    await front(desktop);
+    await call('Page.navigate',{url:url+'/'});
+    await visible('.chat-item[data-chat-id="'+direct+'"]');
+    await evaluate(`(()=>{
+      const raw=window.fetch;
+      window.fetch=async(p,o)=>{
+        if (p==='/api/spaces'&&o?.method==='POST'&&JSON.parse(o.body).action==='link-hashtag') {
+          window.linkedBody=JSON.parse(o.body);window.fetch=raw;
+          return Response.json({id:'saved'});
+        }
+        const res=await raw(p,o);
+        if(typeof p==='string'&&p.startsWith('/api/messages?')){
+          const rows=await res.json(),m=rows.find(m=>m.msg_id==='second');
+          if(m){m.unassigned_tag='#book';m.from_me=1;m.text_content='#book Chapter 1';}
+          return Response.json(rows);
+        }
+        return res;
+      };
+    })()`);
+    await click('.chat-item[data-chat-id="'+direct+'"]');
+    await click('#msg-second .note-link');
+    await visible(option(review));
+    assert.equal(await text('#destination-title'),'Link hashtag');
+    assert.equal(await evaluate(element(option(review))+'.type'),'radio');
+    assert(await evaluate(element(confirm)+'.disabled'));
+    assert(!await evaluate(element('#destination-archived')+'.getClientRects().length'));
+    await click(option(review));
+    assert.equal(await text(confirm),'Link and save');
+    await click(confirm);
+    await closed();
+    assert.deepEqual(await evaluate('window.linkedBody'),{action:'link-hashtag',chat_id:direct,
+      incarnation:directID,msg_id:'second',hashtag:'#book',space_id:review});
+    await wait('!'+element('#msg-second .note-link'));
+    console.log('PASS unmatched Notes tag offers one active destination and explicit Link and save');
+
+    await click('#tab-mode-spaces');
+    await click('#space-new');
+    await value('#space-dialog [aria-label="Space name"]','Reading list');
+    await value(tag,'#Books');
+    await click('#space-dialog button[type=submit]');
+    await closed();
+    await wait(element('#space-name strong')+'?.innerText==="Reading list"');
+    for (const label of ['Pin space','Unpin space']) {
+      await click('#space-info');
+      assert.match(await text('#space-dialog'),/#books/);
+      await evaluate(`[...document.querySelectorAll('#space-dialog button')].find(b=>b.textContent===${JSON.stringify(label)}).click()`);
+      await closed();
+      await wait(`Boolean(document.querySelector('.space-row[aria-current=true] .space-pin'))===${label==='Pin space'}`);
+      assert.equal(await text('.space-row strong'),'Inbox');
+    }
+    console.log('PASS New space saves the hashtag and ordinary pinning keeps Inbox first');
   } finally {db.close();}
 };

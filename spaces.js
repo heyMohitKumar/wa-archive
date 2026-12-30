@@ -157,7 +157,28 @@ function linked(row) {
   return {...row, link: `/api/spaces/entries/${row.id}/open#entry`};
 }
 
-export function installSpaces(app, db, notify, sources, files, open, tmp) {
+// Only this projection may leave the archive after explicit WhatsApp confirmation.
+// In particular, e.text is a private annotation on a reference or snapshot.
+export function spaceForwardContent(e) {
+  let text, file;
+  if (e.kind === 'text') text = e.text;
+  else if (e.kind === 'checklist') {
+    const open = e.items.filter(item=>!item.checked);
+    if (!open.length) return null;
+    text = [e.text,...open.map(item=>'☐ '+item.text)].filter(Boolean).join('\n');
+  } else if (e.source) {
+    text = e.kind === 'attachment' ? e.text : e.source.text;
+    if (e.source.file) {
+      const {name,mime,category,url} = e.source.file;
+      if (!url) return null;
+      file = {name,mime,category};
+    }
+  }
+  if (!file && !text?.trim()) return null;
+  return {text:text || '',file};
+}
+
+export function installSpaces(app, db, notify, sources, files, open, tmp, notes) {
   const saved = row => ['snapshot','reference','attachment'].includes(row.kind);
   const readItems = db.prepare('SELECT id,text,checked FROM checklist_items WHERE entry_id=? ORDER BY position');
   const insertItem = db.prepare('INSERT INTO checklist_items(id,entry_id,position,text,checked) VALUES(?,?,?,?,?)');
@@ -165,6 +186,10 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
     const result = linked(row);
     if (row.kind === 'checklist') result.items = readItems.all(row.id);
     if (saved(row)) sources.detail(result);
+    // Editing a referenced WhatsApp message doesn't bump the entry version.
+    const payload = spaceForwardContent(result);
+    if (payload) result.forwardKey = createHash('sha256')
+      .update(JSON.stringify([row.space_id,row.id,row.version,payload])).digest('hex');
     return result;
   }
 
@@ -227,10 +252,22 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
   function mutate(b,reserved,now=Date.now()) {
     switch (b.action) {
       case 'create-space': {
-        fields(b,['action','name','icon']);
+        fields(b,['action','name','icon','hashtag']);
         const id = randomUUID();
-        db.prepare('INSERT INTO spaces(id,name,icon,created_at,activity) VALUES(?,?,?,?,?)')
-          .run(id,name(b.name),'icon' in b ? string(b.icon,64,true) : '',now,now);
+        const tag = 'hashtag' in b ? hashtag(b.hashtag) : null;
+        if (tag) check(!db.prepare('SELECT 1 FROM spaces WHERE hashtag=?').get(tag),
+          409,'That hashtag belongs to another space.');
+        db.prepare('INSERT INTO spaces(id,name,icon,created_at,activity,hashtag) VALUES(?,?,?,?,?,?)')
+          .run(id,name(b.name),'icon' in b ? string(b.icon,64,true) : '',now,now,tag);
+        return id;
+      }
+      case 'link-hashtag': {
+        fields(b,['action','chat_id','incarnation','msg_id','hashtag','space_id']);
+        for (const key of ['chat_id','incarnation','msg_id']) string(b[key],180);
+        check(notes && hashtag(b.hashtag) === b.hashtag);
+        const s = space(b.space_id);
+        const id = notes.link(b,s,check,now);
+        used.run(s.id);
         return id;
       }
       case 'update-space': {
@@ -491,7 +528,8 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
     }
     const {id,replay} = write.immediate(token,body,reserved);
     if (!replay) {
-      notify({type:'spaces_changed'});
+      const tags=body.action==='link-hashtag' || 'hashtag' in body || body.action==='delete-space';
+      notify(tags ? {type:'spaces_changed',hashtags:true} : {type:'spaces_changed'});
       files.kick();
     }
     const result = {id};
@@ -557,7 +595,8 @@ export function installSpaces(app, db, notify, sources, files, open, tmp) {
     check(archived === '0' || archived === '1');
     check(typeof offset === 'string' && /^\d{1,8}$/.test(offset));
     const params = {archived:Number(archived),exclude:string(exclude,64,true),q:string(q,160,true).trim(),offset:Number(offset)};
-    const eligible = 'id!=@exclude AND (archived=0 OR @archived)';
+    const eligible = req.query.unassigned==='1' ? 'id!=@exclude AND archived=0 AND hashtag IS NULL'
+      : 'id!=@exclude AND (archived=0 OR @archived)';
     const rows = db.prepare(`WITH recent AS (SELECT id FROM spaces
         WHERE ${eligible} AND pinned=0 AND last_used IS NOT NULL ORDER BY last_used DESC LIMIT 3)
       SELECT id,name,icon,pinned,archived,id IN recent AS recent FROM spaces
