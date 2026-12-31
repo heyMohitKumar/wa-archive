@@ -802,12 +802,24 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
       const raw=window.fetch;
       const ids=Array.from({length:6},(_,i)=>'sd'+i);
       const preview={ids,tag:'#pages',name:'Pages',duplicate:true,confirm:'1'.repeat(64)};
+      window.photoFetches=[];
+      window.hdRequests={};
       const src=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
       Object.defineProperty(HTMLImageElement.prototype,'src',{...src,set(url){
         src.set.call(this,String(url).includes('/api/media?')?'/icon-192.png':url);
       }});
       window.fetch=async(p,o)=>{
-        if (String(p).startsWith('/api/media?'))return raw('/icon-192.png');
+        if (String(p).startsWith('/api/media?')){
+          const mid=new URL(p,location.href).searchParams.get('mid');
+          photoFetches.push(mid);
+          if(mid.startsWith('hd')){
+            const response=await new Promise(resolve=>{hdRequests[mid]=resolve;});
+            if(response==='offline')throw Error('Offline');
+            if(response==='broken')return new Response('broken',{headers:{'Content-Type':'image/jpeg'}});
+            return raw('/icon-512.png');
+          }
+          return raw('/icon-192.png');
+        }
         if (p==='/api/spaces' && o?.method==='POST' && JSON.parse(o.body).action==='apply-photo-tag') {
           window.photoBody=JSON.parse(o.body);
           return Response.json({id:'retained'});
@@ -833,10 +845,47 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     assert.equal(await evaluate("document.querySelectorAll('.msg-row .att-photo-btn').length"),6);
     assert.equal(await evaluate("document.querySelectorAll('.msg-row .change-label').length"),5);
     assert.equal(await text('#msg-sd3 .change-label'),'Saved via #pages');
-    for(let i=0;i<6;i++) {
+    for(let i=5;i>=0;i--) {
       const selector=`#msg-sd${i} #msg-hd${i} img`;
-      assert.match(await evaluate(element(selector)+'.dataset.original'),new RegExp('mid=hd'+i+'$'));
+      assert.match(await evaluate(element(selector)+'.dataset.original'),new RegExp('mid=sd'+i+'$'));
+      assert.match(await evaluate(element(selector)+'.dataset.full'),new RegExp('mid=hd'+i+'$'));
+      await evaluate(element(selector)+".scrollIntoView({block:'center',behavior:'instant'})");
+      await wait(element(selector)+'.naturalWidth===192');
     }
+    assert.deepEqual(await evaluate('photoFetches.slice().sort()'),['sd0','sd1','sd2','sd3','sd4','sd5']);
+    const lightbox=element('#lightbox-img');
+    const previewMatches=id=>`${lightbox}.src===${element('#msg-sd'+id+' img')}.src && ${lightbox}.naturalWidth===192`;
+    const openPhoto=async id=>{
+      const selector='#msg-sd'+id+' .att-photo-btn';
+      // No timer or network turn between clicking the photo and assigning its preview.
+      assert(await evaluate(`(()=>{const b=${element(selector)};b.click();return ${lightbox}.src===b.querySelector('img').src &&
+        ${element('#lightbox-loading')}.classList.contains('hidden')})()`));
+      await wait(previewMatches(id));
+      await wait(`typeof hdRequests.hd${id}==='function'`);
+      assert.match(await evaluate(element('#lightbox-download')+'.href'),new RegExp('mid=hd'+id+'&download=1$'));
+    };
+    await openPhoto(0);
+    await click('#btn-lightbox-next');
+    await wait(previewMatches(1));
+    await evaluate("hdRequests.hd0('ok')");
+    await wait("typeof hdRequests.hd1==='function'");
+    await click('#btn-zoom-in');
+    const zoom=await text('#btn-zoom-reset');
+    await evaluate("hdRequests.hd1('ok')");
+    await wait(lightbox+'.naturalWidth===512');
+    assert.equal(await text('#btn-zoom-reset'),zoom);
+    await click('#btn-close-lightbox');
+    await openPhoto(2);
+    await evaluate("hdRequests.hd2('broken')");
+    await wait(element('#lightbox-sub')+".textContent.includes('Showing preview')");
+    assert(await evaluate(previewMatches(2)));
+    await click('#btn-close-lightbox');
+    await openPhoto(3);
+    await click('#btn-close-lightbox');
+    await evaluate("hdRequests.hd3('ok')");
+    await delay(150);
+    assert(!await evaluate(lightbox+".hasAttribute('src')"));
+    console.log('PASS standard photo scroll, immediate viewer, delayed HD, zoom, damaged HD and late response after close');
     await click(dots('sd0'));
     await click(action('erase'));
     assert.match(await text('#archive-action-note'),/standard and HD/);
@@ -848,6 +897,17 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await click('#photo-review-cancel');
     assert(!await evaluate('window.photoBody'));
     await size(320,568);
+    await tap('#msg-sd4 .att-photo-btn');
+    await wait(previewMatches(4));
+    await evaluate("hdRequests.hd4('offline')");
+    await wait(element('#lightbox-sub')+".textContent.includes('Showing preview')");
+    assert(await evaluate(previewMatches(4)));
+    await click('#btn-close-lightbox');
+    await tap('#msg-sd5 .att-photo-btn');
+    await wait(previewMatches(5));
+    await evaluate("hdRequests.hd5('ok')");
+    await wait(lightbox+'.naturalWidth===512');
+    await click('#btn-close-lightbox');
     await click('#msg-sd0 [data-review-photos]');
     await fits('#photo-review');
     await wait("!document.querySelector('#photo-review-apply').disabled");
@@ -858,7 +918,7 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await size(1280);
     await call('Page.navigate',{url:url+'/'});
     await visible('.chat-item[data-chat-id="'+direct+'"]');
-    console.log('PASS six HD photo bubbles from twelve rows, shuffled uploads, desktop cancellation and phone album review');
+    console.log('PASS six paired photo bubbles from twelve rows, touch preview with offline and successful HD, desktop cancellation and phone album review');
 
     await click('#tab-mode-spaces');
     await click('#space-new');

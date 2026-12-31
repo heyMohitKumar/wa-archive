@@ -988,6 +988,7 @@
   function renderAttachmentHtml(m, highlightQ = "", timeline = false) {
     if (!m.media_category && !m.file_name) return "";
     const photoAlias=timeline && m.photoChild ? messageAttrs(m.photoChild) : '';
+    const standard=m;
     if (m.photoChild?.media_status==='saved') m=m.photoChild;
 
     if (m.media_status === "expired") {
@@ -1022,13 +1023,12 @@
     const driveUrl = m.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(m.drive_file_id)}/view` : "";
 
     if (m.media_category === "Photos") {
-      // A newly arrived image can be shown with the update itself. This is
-      // a display-sized preview, not WhatsApp's tiny embedded thumbnail.
-      const preview=m.arrival_preview&&!originals.has(viewUrl)
-        ? `src="data:image/jpeg;base64,${escapeHtml(m.arrival_preview)}"` : '';
+      const arrival=standard.arrival_preview || m.arrival_preview;
+      const preview=arrival&&!originals.has(photoPreviewUrl(standard,viewUrl))
+        ? `src="data:image/jpeg;base64,${escapeHtml(arrival)}"` : '';
       return `
         <button type="button" ${photoAlias} class="att-photo-btn" data-lightbox-path="${escapeHtml(m.media_rel_path)}" data-lightbox-drive="${escapeHtml(driveUrl)}" data-lightbox-title="${escapeHtml(m.file_name || "Photo")}" data-lightbox-sub="${escapeHtml(formatFullDate(m.timestamp) + " " + formatTime(m.timestamp))}">
-          <img ${preview} data-original="${escapeHtml(viewUrl)}" data-ratio="${Number.isFinite(m.photo_ratio)&&m.photo_ratio>0?m.photo_ratio:''}" alt="${escapeHtml(m.file_name || "Photo")}" decoding="async" />
+          <img ${preview} ${photoSources(standard,viewUrl)} data-ratio="${Number.isFinite(m.photo_ratio)&&m.photo_ratio>0?m.photo_ratio:''}" alt="${escapeHtml(m.file_name || "Photo")}" decoding="async" />
         </button>
       `;
     }
@@ -1225,6 +1225,12 @@
       if(!img.isConnected)return;
       if(originals.get(url)?.src===img.src)discardOriginal(url);
       if(img.src.startsWith('data:')&&img.naturalWidth)return;
+      // An unavailable standard file must not hide a usable HD original.
+      if(img.dataset.full && img.dataset.full!==url){
+        img.dataset.original=img.dataset.full;
+        delete img.dataset.full;
+        return showOriginal(img,priority);
+      }
       img.parentElement.dataset.photoState='failed';
     };
     originalImage(url,priority,messagesListEl.contains(img)).then(src=>{
@@ -2179,7 +2185,7 @@
           const driveUrl = image.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(image.drive_file_id)}/view` : "";
           thumbHtml = `
             <div class="vault-thumb" data-lightbox-path="${escapeHtml(image.media_rel_path)}" data-lightbox-drive="${escapeHtml(driveUrl)}" data-lightbox-title="${escapeHtml(image.file_name || "")}" data-lightbox-sub="${escapeHtml(m.chat_name + " · " + formatFullDate(m.timestamp))}">
-              <img data-original="${escapeHtml(viewUrl)}" alt="${escapeHtml(parsed.title)}" decoding="async" />
+              <img ${photoSources(m,viewUrl)} alt="${escapeHtml(parsed.title)}" decoding="async" />
             </div>
           `;
         } else if (video) {
@@ -2613,22 +2619,41 @@
   function mediaUrl(m){
     if (m.photo_pair?.ready && m.msg_id===m.photo_pair.parent)
       return '/api/media?'+new URLSearchParams({chat:m.chat_id,mid:m.photo_pair.hd});
+    return fileMediaUrl(m);
+  }
+  function fileMediaUrl(m){
     const params=new URLSearchParams({path:m.media_rel_path});
     if(m.chat_id&&m.msg_id){params.set('chat',m.chat_id);params.set('mid',m.msg_id);}
     return '/api/media?'+params;
+  }
+  // The scroller decodes only the standard upload. The viewer and download
+  // keep the HD identity, including when only the parent is on this page.
+  function photoPreviewUrl(m,full){
+    return m.media_status==='saved' && m.photo_pair?.ready && m.msg_id===m.photo_pair.parent
+      ? fileMediaUrl(m) : full;
+  }
+  function photoSources(m,full){
+    const preview=photoPreviewUrl(m,full);
+    return `data-original="${escapeHtml(preview)}"`+
+      (preview===full?'':` data-full="${escapeHtml(full)}"`);
   }
   function openLightbox(relPath, title, sub, driveUrl = "") {
     profilePhotoReqSeq++;
     revokeLightboxObjectUrl();
     $("lightbox-loading")?.classList.add("hidden");
     const triggers = Array.from(document.querySelectorAll("[data-lightbox-path]")).filter(el=>el.getClientRects().length);
-    state.lightboxItems = triggers.map((el) => ({
-      path: el.dataset.lightboxPath,
-      directUrl:el.querySelector('img')?.dataset.original||el.querySelector('img')?.getAttribute('src')||undefined,
-      drive: el.dataset.lightboxDrive || "",
-      title: el.dataset.lightboxTitle || "Image",
-      sub: el.dataset.lightboxSub || ""
-    }));
+    state.lightboxItems = triggers.map(el=>{
+      const img=el.querySelector('img');
+      return {
+        path: el.dataset.lightboxPath,
+        directUrl:img?.dataset.full || img?.dataset.original || img?.getAttribute('src') || undefined,
+        previewUrl:img?.dataset.full ? img.dataset.original : undefined,
+        arrival:img?.src.startsWith('data:') ? img.src : undefined,
+        drive: el.dataset.lightboxDrive || "",
+        title: el.dataset.lightboxTitle || "Image",
+        sub: el.dataset.lightboxSub || ""
+      };
+    });
     const idx = state.lightboxItems.findIndex((it) => it.path === relPath);
     state.lightboxIndex = idx >= 0 ? idx : 0;
     if (state.lightboxItems.length === 0) {
@@ -2737,21 +2762,44 @@
     img.style.removeProperty("translate");
     const request=++profilePhotoReqSeq;
     const loading=$('lightbox-loading');
-    img.removeAttribute('src');
-    loading.classList.toggle('hidden',originals.has(viewUrl));
+    // Paint the same in-memory preview on this tap, without waiting for HD.
+    // A swipe may reach a preview whose transfer is still in progress.
+    const preview=originals.get(item.previewUrl)?.src || item.arrival;
+    if(preview)img.src=preview;
+    else img.removeAttribute('src');
+    loading.classList.toggle('hidden',!!preview || originals.has(viewUrl));
+    if(!preview && downloads.has(item.previewUrl)){
+      originalImage(item.previewUrl,'high').then(src=>{
+        if(request!==profilePhotoReqSeq || img.hasAttribute('src'))return;
+        img.src=src;
+        loading.classList.add('hidden');
+      },()=>{});
+    }
     // Avoid keeping reference photos in the chat preview cache after erasure.
-    (item.space ? Promise.resolve(viewUrl) : originalImage(viewUrl,'high')).then(src=>{
+    (item.space ? Promise.resolve(viewUrl) : originalImage(viewUrl,'high')).then(async src=>{
       if(request!==profilePhotoReqSeq)return;
+      if(item.previewUrl || item.arrival){
+        const full=new Image();
+        full.src=src;
+        try { await full.decode(); }
+        catch(err){
+          if(originals.get(viewUrl)?.src===src)discardOriginal(viewUrl);
+          throw err;
+        }
+        if(request!==profilePhotoReqSeq || originals.get(viewUrl)?.src!==src)return;
+      }
       img.src=src;
       loading.classList.add('hidden');
       // If an earlier inline fetch failed, a successful retry repairs it too.
       for(const preview of document.querySelectorAll('img[data-original]')){
         if(preview.dataset.original===viewUrl&&preview.parentElement.dataset.photoState==='failed')showOriginal(preview);
       }
-    },()=>{
+    }).catch(()=>{
       if(request!==profilePhotoReqSeq)return;
       loading.classList.add('hidden');
-      $('lightbox-sub').textContent='Photo unavailable. Open it again to retry.';
+      $('lightbox-sub').textContent=img.hasAttribute('src')
+        ? 'Showing preview. Reopen to retry the full photo.'
+        : 'Photo unavailable. Open it again to retry.';
     });
     applyLightboxTransform();
 
@@ -2779,11 +2827,11 @@
 
   function closeLightbox() {
     if (state.lightboxItems[state.lightboxIndex]?.space) {
-      state.lightboxItems=[];
-      state.lightboxIndex=-1;
       $('lightbox-title').textContent=$('lightbox-sub').textContent='';
       $('lightbox-download').removeAttribute('href');
     }
+    state.lightboxItems=[];
+    state.lightboxIndex=-1;
     profilePhotoReqSeq++;
     resetLightboxGestures();
     revokeLightboxObjectUrl();
