@@ -4,6 +4,18 @@ Update in place with IST dates and verified facts. Keep the full history in Git.
 
 ## Current position
 
+**31 Dec 2026, 18:43 IST · Immediate photo viewer · released**
+
+- **Source** · `fix/instant-photo-viewer` at `1739013ef30042577285c26f01e7f77d51454754`. Paired photos use standard previews in chat, search and Vault. Open the loaded preview immediately and decode HD in the background, keeping zoom, rotation and the HD download target. Only `public/app.js` changes in the installation. No schema change.
+- **Checks** · Passed 78 Node, 39 fault, 47 Chrome (mobile emulated), 10 updater and four upgrade checks, JS syntax, `bash -n deploy.sh` and `git diff --check`. First UI test assumed offscreen images were decoded; corrected it to scroll to each photo. Fault suite timed out under concurrent load, then passed separately.
+- **Recovery** · Rehearsed apply, rollback and reapply. Verified pinned GCP, prior installation, both kits, paired Drive backup, SQLite and all six indexes. Private `~/wa-instant-nD3xGyBt/` holds `app-before/`, `kit-before/`, `backup-before/` and offline `recovery/` with `data.tar`, `standalone.sqlite` and both outbox inventories. Removed temporary validation copies. Stopped-writer rollback to `38d1a89` uses plan `d2303226de60c543e098cc095020b7b56342242b6939c3737682a59b16a18474`. Keep current data, session and both outboxes.
+- **Live** · Writer stopped 18:36:57 IST; WhatsApp open 18:38:29. Both services active and enabled with zero automatic restarts, loopback media HTTP 200, tailnet only. Verified 62 files, both units, unchanged schema, 399 conversations, 26,438 message keys, pins, Spaces, deletion markers and both outboxes. Confirmed six standard previews with six matching HD viewer targets on the reported Notes response. Verified sizes and SHA-256 of all twelve originals. No live test sends or receipts.
+- **UI** · All 23 private HTTPS assets matched. Repeated 47 Chrome checks in isolation with those bytes. Six synthetic 960×1280 previews loaded without HD requests. On click, the preview appeared before releasing the delayed 3060×4080 original; zoom, rotation and HD download worked. Last three click-to-frame callbacks took 20–114 ms. Scroll frame times varied, with occasional stalls in emulation. Physical phone performance unverified.
+- **Mirrors** · GitHub `main` fast-forwarded through `1739013` and verified. Published `public/app.js` and `README.md`. GCP `~/kit` and Drive `_System_Project` readback matched 69/69 at 18:43:12 IST, manifest SHA-256 `8211757c1dd0faa7b9fa2706afec344a3681c9b381dd66cd11753c368338d41a`. Final comparison zero differences. Azure untouched.
+- **Follow-up** · Check on a physical phone if scrolling still pauses. At 18:43 two pre-existing conflicting moves and seven held originals remained; preserve both sides. Pending transcript uploads varied from six to seven. No pending media downloads or uncertain sends on the final check.
+
+## Previous release
+
 **31 Dec 2026, 17:51 IST · Notes photo pairs and album routing · released**
 
 - **Investigation** · Read-only GCP checks found six unique SD/HD photo pairs in five seconds. Both versions of the first page carried the caption and each had one automatic Space reference. The archive did not retain the album key. No customer media or identifiers copied into fixtures.
@@ -16,7 +28,7 @@ Update in place with IST dates and verified facts. Keep the full history in Git.
 - **Mirrors** · GitHub `main` fast-forwarded from `4c2e3fe` through `db86e44` and verified. Published 15 reviewed paths. GCP `~/kit` and Drive `_System_Project` readback matched 69/69 at 17:50:55 IST, manifest SHA-256 `da77dbfbaa671f4007ca8c2c781bf3d9b5fcca33b4cc9d200d92badb60d2ff77`. Final comparison zero differences. Azure untouched.
 - **Follow-up** · Check album association keys on the first new phone send. Two existing conflicting moves, six transcript uploads and seven held originals remain. Preserve both sides. No uncertain sends, pending media downloads, cleanup or Spaces jobs.
 
-## Last release
+## Earlier releases
 
 **30 Dec 2026, 17:53 IST · Archive-only permanent deletion · released**
 
@@ -26,8 +38,6 @@ Update in place with IST dates and verified facts. Keep the full history in Git.
 - **Live** · Writer stopped 17:46:20 IST, WhatsApp open 17:47:55. Verified 62 files and both units. Both services active and enabled with zero automatic restarts, loopback media HTTP 200, private HTTPS only. Preserved 397 chat identities, 26,112 message keys, pins, Spaces, deletion markers and outbox bytes. SQLite, foreign keys, six indexes, Inbox guards, timelines and direct/group download hashes passed. All 23 HTTPS assets matched. Repeated 45 Chrome checks on those assets in isolation. No live test deletions, sends or receipts.
 - **Mirrors** · GitHub `main` fast-forwarded from `1edb80b` through `7abc8a9` and verified. Published nine reviewed paths. At 17:52:34 IST GCP `~/kit` and Drive `_System_Project` readback matched 69/69, manifest SHA-256 `024a2f9078d5846dd07cce8d63b47e4fa92c77b2867ae44e977f70ef9c15f827`. Azure untouched.
 - **Follow-up** · Two conflicting moves, six pending transcript uploads and six held originals remain unchanged. Preserve both sides for manual review. No uncertain sends, cleanup, downloads or pending Spaces jobs. Continue checking the substring index on snapshots after sender renames.
-
-## Earlier releases
 
 **30 Dec 2026, 17:19 IST · Space forwarding, Notes hashtags and Inbox controls · released**
 
