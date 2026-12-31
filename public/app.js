@@ -896,10 +896,24 @@
   // Keep both wire IDs in state for pagination, live updates and receipts.
   // Only combine rows in the rendered view, including across page boundaries.
   function displayRows(rows) {
-    if (!rows.some(m=>m.video_pair)) return rows;
+    if (!rows.some(m=>m.video_pair || m.photo_pair)) return rows;
     const children=new Map(), merged=new Map(), hidden=new Set();
     const key=(m,id)=>m.chat_id+'\0'+id;
+    const images=new Map(rows.filter(m=>m.media_category==='Photos').map(m=>[key(m,m.msg_id),m]));
     for (const m of rows) {
+      // Either row may be the last to arrive in a live update. Keep the
+      // caption, actions and chronological position of the standard upload.
+      if (m.photo_pair) {
+        const {parent,hd}=m.photo_pair;
+        const base=images.get(key(m,parent)), child=images.get(key(m,hd));
+        if (!base || !child || base.from_me!==child.from_me || merged.has(base) ||
+            [base,child].some(r=>r.revoked_at || r.edited_at ||
+              !['pending','saved'].includes(r.media_status) ||
+              (r.photo_pair && (r.photo_pair.hd!==hd || r.photo_pair.parent!==parent)))) continue;
+        merged.set(base,{...base,photoChild:child,photo_pair:m.photo_pair,
+          message_pinned:base.message_pinned || child.message_pinned});
+        hidden.add(child);
+      }
       if (!m.video_pair) continue;
       const parent=key(m,m.video_pair.parent);
       children.set(parent,children.has(parent) ? null : m);
@@ -973,6 +987,8 @@
 
   function renderAttachmentHtml(m, highlightQ = "", timeline = false) {
     if (!m.media_category && !m.file_name) return "";
+    const photoAlias=timeline && m.photoChild ? messageAttrs(m.photoChild) : '';
+    if (m.photoChild?.media_status==='saved') m=m.photoChild;
 
     if (m.media_status === "expired") {
       const parsed = attachmentTitle(m);
@@ -1011,7 +1027,7 @@
       const preview=m.arrival_preview&&!originals.has(viewUrl)
         ? `src="data:image/jpeg;base64,${escapeHtml(m.arrival_preview)}"` : '';
       return `
-        <button type="button" class="att-photo-btn" data-lightbox-path="${escapeHtml(m.media_rel_path)}" data-lightbox-drive="${escapeHtml(driveUrl)}" data-lightbox-title="${escapeHtml(m.file_name || "Photo")}" data-lightbox-sub="${escapeHtml(formatFullDate(m.timestamp) + " " + formatTime(m.timestamp))}">
+        <button type="button" ${photoAlias} class="att-photo-btn" data-lightbox-path="${escapeHtml(m.media_rel_path)}" data-lightbox-drive="${escapeHtml(driveUrl)}" data-lightbox-title="${escapeHtml(m.file_name || "Photo")}" data-lightbox-sub="${escapeHtml(formatFullDate(m.timestamp) + " " + formatTime(m.timestamp))}">
           <img ${preview} data-original="${escapeHtml(viewUrl)}" data-ratio="${Number.isFinite(m.photo_ratio)&&m.photo_ratio>0?m.photo_ratio:''}" alt="${escapeHtml(m.file_name || "Photo")}" decoding="async" />
         </button>
       `;
@@ -1434,7 +1450,7 @@
 
       const isOut = Boolean(m.from_me);
       const isHighlighted = state.highlightedMsgId &&
-        (state.highlightedMsgId === m.msg_id || state.highlightedMsgId === m.videoChild?.msg_id);
+        (state.highlightedMsgId === m.msg_id || state.highlightedMsgId === (m.videoChild || m.photoChild)?.msg_id);
       const hlQuery = isHighlighted ? state.inChatQuery.trim() : "";
       const senderHtml = (!isOut && showSender)
         ? `<div class="msg-sender">${highlightMatches(m.sender_name || "Participant", hlQuery)}</div>`
@@ -1465,7 +1481,9 @@
             ${attHtml}
             ${contactHtml}
             ${textHtml}
+            ${m.album_tags ? `<div class="change-label">Saved via ${escapeHtml(m.album_tags.join(' '))}</div>` : ''}
             ${m.unassigned_tag ? `<button type="button" class="space-view note-link" data-link-note="${escapeHtml(m.msg_id)}">Link ${escapeHtml(m.unassigned_tag)} to a Space</button>` : ''}
+            ${m.photo_review ? `<button type="button" class="space-view note-link" data-review-photos="${escapeHtml(m.msg_id)}">Review ${m.photo_review.ids.length} photos for ${escapeHtml(m.photo_review.tag)}</button>` : ''}
             ${changeLabel(m)}
             <div class="msg-footer">
               ${state.chatCategory !== "All" ? `<button type="button" class="msg-copy-btn ${state.chatCategory==='Pinned'?'pin-context':''}" data-context="${escapeHtml(m.msg_id)}">View in chat</button>` : ""}
@@ -1482,6 +1500,53 @@
     watchPreviews(messagesViewportEl);
     liveUI.syncSelection();
     liveUI.scheduleReads();
+  }
+
+  function reviewPhotos(chat,m) {
+    const dialog=$('photo-review'),grid=$('photo-review-items'),apply=$('photo-review-apply');
+    const cancel=$('photo-review-cancel'),status=$('photo-review-status');
+    const {ids,tag,name,duplicate,confirm}=m.photo_review;
+    const body={action:'apply-photo-tag',chat_id:chat.chat_id,incarnation:chat.incarnation,msg_id:m.msg_id,confirm};
+    $('photo-review-title').textContent=`Apply ${tag} to ${ids.length} photos?`;
+    $('photo-review-note').textContent=`Check that all these photos belong together. Save missing photos to “${name}”. `+
+      (duplicate?'Remove the extra Space entry for the first photo. ':'')+'Keep both original files for every photo.';
+    status.textContent='Loading photos…';
+    let loaded=0;
+    apply.disabled=true;
+    cancel.disabled=false;
+    grid.replaceChildren(...ids.map((mid,i)=>{
+      const a=document.createElement('a'),img=document.createElement('img');
+      a.href='/api/media?'+new URLSearchParams({chat:chat.chat_id,mid});
+      a.target='_blank';a.rel='noreferrer';
+      img.alt='Photo '+(i+1);
+      img.onload=()=>{
+        if (grid.contains(img) && ++loaded===ids.length) {
+          status.textContent='Select a photo to open it at full size.';
+          apply.disabled=false;
+        }
+      };
+      img.onerror=()=>{if (grid.contains(img)) status.textContent='A photo is unavailable. Reopen the chat to try again.';};
+      img.src=a.href+'&thumb=1';
+      a.append(img);
+      return a;
+    }));
+    cancel.onclick=()=>dialog.close();
+    dialog.oncancel=e=>{if (cancel.disabled) e.preventDefault();};
+    dialog.onclose=()=>grid.replaceChildren();
+    apply.onclick=async()=>{
+      apply.disabled=cancel.disabled=true;
+      try {
+        await actions.post(body);
+        dialog.close();
+        refreshNoteLinks();
+        showToast(`Applied ${tag} to ${ids.length} photos.`);
+      } catch (err) {
+        status.textContent=err.message;
+        cancel.disabled=false;
+      }
+    };
+    dialog.showModal();
+    cancel.focus();
   }
 
   function renderMessageInfoContent(m) {
@@ -2105,14 +2170,15 @@
       .map((m) => {
         const parsed = attachmentTitle(m);
         const video = m.media_category==="Videos" ? videoSources(m) : null;
-        const viewUrl = video ? video.play : mediaUrl(m);
+        const image=m.photoChild?.media_status==='saved' ? m.photoChild : m;
+        const viewUrl = video ? video.play : mediaUrl(image);
         const dlUrl = viewUrl+'&download=1';
         let thumbHtml = "";
 
         if (m.media_category === "Photos" || m.media_category === "Stickers") {
-          const driveUrl = m.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(m.drive_file_id)}/view` : "";
+          const driveUrl = image.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(image.drive_file_id)}/view` : "";
           thumbHtml = `
-            <div class="vault-thumb" data-lightbox-path="${escapeHtml(m.media_rel_path)}" data-lightbox-drive="${escapeHtml(driveUrl)}" data-lightbox-title="${escapeHtml(m.file_name || "")}" data-lightbox-sub="${escapeHtml(m.chat_name + " · " + formatFullDate(m.timestamp))}">
+            <div class="vault-thumb" data-lightbox-path="${escapeHtml(image.media_rel_path)}" data-lightbox-drive="${escapeHtml(driveUrl)}" data-lightbox-title="${escapeHtml(image.file_name || "")}" data-lightbox-sub="${escapeHtml(m.chat_name + " · " + formatFullDate(m.timestamp))}">
               <img data-original="${escapeHtml(viewUrl)}" alt="${escapeHtml(parsed.title)}" decoding="async" />
             </div>
           `;
@@ -2545,6 +2611,8 @@
   }
 
   function mediaUrl(m){
+    if (m.photo_pair?.ready && m.msg_id===m.photo_pair.parent)
+      return '/api/media?'+new URLSearchParams({chat:m.chat_id,mid:m.photo_pair.hd});
     const params=new URLSearchParams({path:m.media_rel_path});
     if(m.chat_id&&m.msg_id){params.set('chat',m.chat_id);params.set('mid',m.msg_id);}
     return '/api/media?'+params;
@@ -3030,6 +3098,7 @@
           body:JSON.stringify({...target,text,reply_to_id:reply || undefined})});
         drafts.confirmed(batch,0);
       }
+      const album=files.length>1 && text.startsWith('#') ? operationId() : null;
       for (const [i,item] of files.entries()) {
         // A removed file, changed account or retired chat cancels the rest.
         if (batch.d.dead || !batch.d.files.includes(item)) throw Error('Attachment batch stopped. Review the remaining draft.');
@@ -3037,6 +3106,7 @@
         if (!i && text) params.set('caption',text);
         if (!i && reply) params.set('reply_to_id',reply);
         await submitOnce('/api/send-media?'+params,{method:'POST',headers:{
+          ...(album ? {'X-Archive-Album':album} : {}),
           'Content-Type':'application/octet-stream','X-File-Mime':item.file.type || 'application/octet-stream'
         },body:item.file});
         drafts.confirmed(batch,i);
@@ -3344,6 +3414,13 @@
         return;
       }
 
+      const review=e.target.closest('[data-review-photos]');
+      if (review) {
+        const chat=state.activeChat;
+        const m=state.messages.find(m=>m.chat_id===chat?.chat_id && m.msg_id===review.dataset.reviewPhotos);
+        if (m?.photo_review) reviewPhotos(chat,m);
+        return;
+      }
       const linkNote = e.target.closest('[data-link-note]');
       if (linkNote) {
         const chat=state.activeChat;
@@ -4119,7 +4196,7 @@
   function refreshNoteLinks(){
     resetPages();
     if(state.primaryMode!=='chats'||!state.activeChat)return;
-    for(const m of state.messages)if(m.unassigned_tag){
+    for(const m of state.messages)if(m.unassigned_tag || m.photo_review || m.album_tags){
       deltaChat=m.chat_id;deltaIds.add(m.msg_id);
     }
     scheduleDeltas();

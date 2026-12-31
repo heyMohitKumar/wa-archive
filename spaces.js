@@ -270,6 +270,12 @@ export function installSpaces(app, db, notify, sources, files, open, tmp, notes)
         used.run(s.id);
         return id;
       }
+      case 'apply-photo-tag': {
+        fields(b,['action','chat_id','incarnation','msg_id','confirm']);
+        for (const key of ['chat_id','incarnation','msg_id','confirm']) string(b[key],180);
+        check(notes && /^[a-f0-9]{64}$/.test(b.confirm));
+        return notes.applyPhotos(b,check,now);
+      }
       case 'update-space': {
         fields(b,['action','space_id','version','name','icon','pinned','archived','hashtag']);
         const s = space(b.space_id);
@@ -528,7 +534,7 @@ export function installSpaces(app, db, notify, sources, files, open, tmp, notes)
     }
     const {id,replay} = write.immediate(token,body,reserved);
     if (!replay) {
-      const tags=body.action==='link-hashtag' || 'hashtag' in body || body.action==='delete-space';
+      const tags=['link-hashtag','apply-photo-tag','delete-space'].includes(body.action) || 'hashtag' in body;
       notify(tags ? {type:'spaces_changed',hashtags:true} : {type:'spaces_changed'});
       files.kick();
     }

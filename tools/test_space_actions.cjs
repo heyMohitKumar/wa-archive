@@ -794,6 +794,72 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await wait('!'+element('#msg-second .note-link'));
     console.log('PASS unmatched Notes tag offers one active destination and explicit Link and save');
 
+    // Simulate the server's two photo rows per page. Only one side needs
+    // the association when the other arrived in an earlier live update.
+    await call('Page.navigate',{url:url+'/'});
+    await visible('.chat-item[data-chat-id="'+direct+'"]');
+    await evaluate(`(()=>{
+      const raw=window.fetch;
+      const ids=Array.from({length:6},(_,i)=>'sd'+i);
+      const preview={ids,tag:'#pages',name:'Pages',duplicate:true,confirm:'1'.repeat(64)};
+      const src=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
+      Object.defineProperty(HTMLImageElement.prototype,'src',{...src,set(url){
+        src.set.call(this,String(url).includes('/api/media?')?'/icon-192.png':url);
+      }});
+      window.fetch=async(p,o)=>{
+        if (String(p).startsWith('/api/media?'))return raw('/icon-192.png');
+        if (p==='/api/spaces' && o?.method==='POST' && JSON.parse(o.body).action==='apply-photo-tag') {
+          window.photoBody=JSON.parse(o.body);
+          return Response.json({id:'retained'});
+        }
+        const res=await raw(p,o);
+        if(typeof p==='string'&&p.startsWith('/api/messages?')){
+          const rows=await res.json(),base=rows.find(m=>m.msg_id==='second');
+          function page(i,hd) {
+            const id=(hd?'hd':'sd')+i;
+            return {...base,msg_id:id,_rowid:900+i+(hd?6:0),media_category:'Photos',msg_type:'imageMessage',
+              media_status:'saved',file_name:id+'.png',media_rel_path:'demo/'+id+'.png',from_me:1,
+              text_content:i?'':'#pages One',photo_review:!i&&!hd?preview:null,
+              album_tags:i&&!hd?['#pages']:null,
+              photo_pair:i%2===+hd?{parent:'sd'+i,hd:'hd'+i,ready:true}:null};
+          }
+          return Response.json([...ids.map((_,i)=>page(i,false)),...[4,2,0,5,3,1].map(i=>page(i,true))]);
+        }
+        return res;
+      };
+    })()`);
+    await click('.chat-item[data-chat-id="'+direct+'"]');
+    await visible('#msg-sd0 [data-review-photos]');
+    assert.equal(await evaluate("document.querySelectorAll('.msg-row .att-photo-btn').length"),6);
+    assert.equal(await evaluate("document.querySelectorAll('.msg-row .change-label').length"),5);
+    assert.equal(await text('#msg-sd3 .change-label'),'Saved via #pages');
+    for(let i=0;i<6;i++) {
+      const selector=`#msg-sd${i} #msg-hd${i} img`;
+      assert.match(await evaluate(element(selector)+'.dataset.original'),new RegExp('mid=hd'+i+'$'));
+    }
+    await click(dots('sd0'));
+    await click(action('erase'));
+    assert.match(await text('#archive-action-note'),/standard and HD/);
+    await click('#archive-action-cancel');
+    await closed();
+    await click('#msg-sd0 [data-review-photos]');
+    await fits('#photo-review');
+    assert.match(await text('#photo-review-note'),/Remove the extra Space entry/);
+    await click('#photo-review-cancel');
+    assert(!await evaluate('window.photoBody'));
+    await size(320,568);
+    await click('#msg-sd0 [data-review-photos]');
+    await fits('#photo-review');
+    await wait("!document.querySelector('#photo-review-apply').disabled");
+    await click('#photo-review-apply');
+    await closed();
+    assert.deepEqual(await evaluate('window.photoBody'),{action:'apply-photo-tag',chat_id:direct,
+      incarnation:directID,msg_id:'sd0',confirm:'1'.repeat(64)});
+    await size(1280);
+    await call('Page.navigate',{url:url+'/'});
+    await visible('.chat-item[data-chat-id="'+direct+'"]');
+    console.log('PASS six HD photo bubbles from twelve rows, shuffled uploads, desktop cancellation and phone album review');
+
     await click('#tab-mode-spaces');
     await click('#space-new');
     await value('#space-dialog [aria-label="Space name"]','Reading list');

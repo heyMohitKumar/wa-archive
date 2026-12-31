@@ -447,7 +447,7 @@ window.archiveSpaceActions = function({isMobile,toast,openSpace}) {
     if (opened() || !items.length) return;
     session = {operation,items,source,group,labels,done,parts,choices:new Map(),request:0};
     const count = items.length, saving = operation === 'save', deleting = operation === 'delete';
-    preview.textContent = operation==='route' ? `Choose a space without a hashtag. Save this message there once and automatically save future notes starting with ${source.hashtag}.`
+    preview.textContent = operation==='route' ? `Choose a space without a hashtag. Save this message and any linked album items there once. Future notes starting with ${source.hashtag} go there too.`
       : deleting ? 'Permanently delete '+count+(count===1?' entry':' entries')+' from “'+spaceName+'”? This cannot be undone.'
       : count === 1 ? labels[0]?.slice(0,140) || (saving?'Message':'Entry')
       : parts ? count+' selected items'+(saving && parts.some(p=>p.operation==='copy')?' · Notes apply to messages only. Space entries are copied.':'')

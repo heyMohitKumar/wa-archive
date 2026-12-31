@@ -51,7 +51,7 @@ export function messageChanges({db,canonical,notify,dirty,sock,originalKey,readT
         return res.status(400).json({error:'Confirm 1–50 messages from one conversation.'});
       try{
         if(canonical(chat)!==chat||deletion.busy())throw Error('Conversation changed or busy. Check it before deleting.');
-        const targets=deletion.expand(chat,ids);
+        const targets=deletion.expand(chat,ids,req.body.photo_pairs);
         // The archive transaction is synchronous. Respect in-flight edits and revokes.
         if(targets.some(id=>active.has(JSON.stringify([chat,id]))))throw Error('A message change is already in progress.');
         const result=deletion.remove(chat,incarnation,targets);

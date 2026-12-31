@@ -22,12 +22,12 @@ import {disconnectInfo,retryDelay} from './socket-retry.js';
 import {spaceSources} from './space-sources.js';
 import {spaceStorage,spaceReader} from './space-storage.js';
 import {migrateSpaces, installSpaces, validateSpaces, spaceForwardContent} from './spaces.js';
-import {noteArrivals,noteRouter,noteLinks} from './space-routing.js';
+import {albumKey,noteArrivals,noteRouter,noteLinks} from './space-routing.js';
 import {chatPrivacy,validateChatPrivacy} from './chat-private.js';
 import {installUnifiedSearch} from './unified-search.js';
 import {installUnifiedIndex,validateUnifiedIndex} from './search-index.js';
 import { installSearchIndex, substringFilter, chatMatches } from './archive-search.js';
-import { videoPairLookup, withVideoAssociation } from './video-pairs.js';
+import { videoPairLookup, photoPairLookup, withMediaAssociation, isQualityChild } from './video-pairs.js';
 import Database from "better-sqlite3";
 import {createInbox} from './inbox.js';
 import {createErasure} from './erasure.js';
@@ -199,6 +199,8 @@ if(!msgCols.has('message_pinned'))db.exec('ALTER TABLE messages ADD COLUMN messa
 db.exec(`CREATE INDEX IF NOT EXISTS idx_message_pins ON messages(chat_id,timestamp) WHERE message_pinned=1;
   CREATE INDEX IF NOT EXISTS idx_chat_find ON messages(chat_id,timestamp,text_content,file_name,sender_name)`);
 for(const [name,type] of [['edited_at','INTEGER'],['revoked_at','INTEGER'],['revoke_label','TEXT'],['wa_key','TEXT']])if(!msgCols.has(name))db.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
+if(!msgCols.has('note_album'))db.exec('ALTER TABLE messages ADD COLUMN note_album BLOB');
+db.exec('CREATE INDEX IF NOT EXISTS notes_album ON messages(chat_id,note_album) WHERE note_album IS NOT NULL');
 db.exec('CREATE TABLE IF NOT EXISTS archive_names(jid TEXT PRIMARY KEY,name TEXT NOT NULL) WITHOUT ROWID');
 db.exec('CREATE TABLE IF NOT EXISTS archive_rename_jobs(jid TEXT PRIMARY KEY,old_folder TEXT,old_name TEXT,name TEXT NOT NULL)');
 installStorage(db);
@@ -2410,13 +2412,22 @@ const changes=messageChanges({db,canonical:canon,notify:broadcastSSE,dirty:(c,m)
   forgotten:(c,id)=>erasure.replay(c,id),
   originalKey:r=>r.wa_key?{...JSON.parse(r.wa_key),id:r.msg_id,fromMe:true}:{remoteJid:r.chat_id,id:r.msg_id,fromMe:true},
   readText:editText});
-const routeNote=noteRouter(db);
-function noteEvent(sock,msg,chat,fresh) {
+const noteChanged=(chat,id)=>inbox.touch(chat,id);
+const routeNote=noteRouter(db,noteChanged);
+function noteEvent(sock,msg,chat,fresh,association,batch) {
   const key=msg.key, account=normalizePnJid(sock?.user?.id);
   const realSelf=jid=>!!jid && jid!=='me' && isSelfJid(sock,jid);
   if (!account || key?.fromMe!==true || chat.is_group || chat.chat_id!==account ||
       !realSelf(key.remoteJid) || [key.remoteJidAlt,key.participant,msg.message?.deviceSentMessage?.destinationJid]
         .some(jid=>jid && !realSelf(jid))) return null;
+  if (!fresh) return {fresh:false};
+  if (batch) return {fresh,album:albumKey(chat,'composer',batch)};
+  const parent=association?.parentMessageKey;
+  if ([1,'MEDIA_ALBUM'].includes(association?.associationType) &&
+      typeof parent?.id==='string' && parent.id && parent.id.length<=180 &&
+      (!parent.remoteJid || realSelf(parent.remoteJid)) && (!parent.participant || realSelf(parent.participant)) &&
+      !(Object.hasOwn(parent,'fromMe') && !parent.fromMe))
+    return {fresh,album:albumKey(chat,'whatsapp',parent.id)};
   return {fresh};
 }
 const archiveInsert=db.transaction((r,name,key,historySnapshot=false,arrival=false,notes=null)=>{
@@ -2430,7 +2441,7 @@ const archiveInsert=db.transaction((r,name,key,historySnapshot=false,arrival=fal
   if(existed)stmtDeleteFts.run(r.msg_id,r.chat_id);stmtInsertFts.run(r.msg_id,r.chat_id,name,r.sender_name,r.text_content||'',r.file_name||'');
   const mutated=changes.flush(r.chat_id,r.msg_id);
   inbox.touch(r.chat_id,r.msg_id);
-  if (notes && !existed && routeNote(c,r,notes.fresh && !historySnapshot && !mutated))
+  if (notes && !existed && routeNote(c,r,notes.fresh && !historySnapshot && !mutated,notes.album))
     queueMicrotask(()=>emitSSE({type:'spaces_changed'}));
   if(arrival&&!historySnapshot&&!existed&&!mutated&&r.from_me===0&&c.is_group===0&&!c.archived_at)return c.incarnation;
 });
@@ -2446,7 +2457,8 @@ const live = createLiveChat({db,
 });
 
 const inbox=createInbox(db,emitSSE,()=>sseClients.size>0);
-const links=noteLinks(db,chat=>!!chat && normalizePnJid(activeSocket?.user?.id)===chat);
+const photoPairs=photoPairLookup(db);
+const links=noteLinks(db,chat=>!!chat && normalizePnJid(activeSocket?.user?.id)===chat,photoPairs,noteChanged);
 const privateChats=chatPrivacy(db,emitSSE);
 installUnifiedIndex(db);
 const spaceFiles=spaceStorage({db,dir:DATA_DIR,tmp:MEDIA_TMP_DIR,outbox:MEDIA_OUTBOX_DIR,remote:RCLONE_REMOTE,
@@ -2456,7 +2468,7 @@ const spaceSource=spaceSources(db,spaceFiles,raw=>{
   const obj=content?.[getContentType(content)] || {};
   const hash=obj.fileSha256;
   return {size:Number(obj.fileLength)||null,sha256:hash ? (typeof hash==='string'?hash:Buffer.from(hash).toString('base64')) : null};
-});
+},photoPairs);
 const openSpaceFile=spaceReader(spaceFiles,spaceSource);
 spaceFiles.start(spaceSource);
 let outboundRequests=0;const activeExports=new Map();
@@ -2623,7 +2635,7 @@ async function archiveMutation(sock,msg,key,kind,stamp,body,history){
   }
   changes.event(key,kind,stamp,body,dest);
 }
-async function processIncomingMessage(sock, msg, isHistorySync = false, localCommit=false, historySnapshot=isHistorySync,arrival=false,noteArrival=localCommit) {
+async function processIncomingMessage(sock, msg, isHistorySync = false, localCommit=false, historySnapshot=isHistorySync,arrival=false,noteArrival=localCommit,batch) {
   if(msg?.key?.remoteJid){
     if(expiredGroupMessage(msg.key.remoteJid,msg.messageTimestamp))return;
     const dest=msg.message?.deviceSentMessage?.destinationJid;if(msg.key.fromMe && isSelfJid(sock,msg.key.remoteJid) && typeof dest==='string' && /@(?:bot|lid|s\.whatsapp\.net)$/.test(dest) && !isSelfJid(sock,dest))msg={...msg,key:{...msg.key,remoteJid:dest,remoteJidAlt:undefined}};
@@ -2796,6 +2808,8 @@ async function processIncomingMessage(sock, msg, isHistorySync = false, localCom
     mimeType = built.mimeType;
   }
 
+  const archivedContent=mediaCategory ? withMediaAssociation(content,msg.message) : content;
+  const association=mediaCategory && archivedContent.messageContextInfo?.messageAssociation;
   const alertInstance=archiveInsert({
     msg_id: targetMsgId,
     chat_id: chatMeta.chat_id,
@@ -2813,11 +2827,12 @@ async function processIncomingMessage(sock, msg, isHistorySync = false, localCom
     media_rel_path: mediaRelPath,
     file_name: finalFileName,
     mime_type: mimeType,
-    raw_message: JSON.stringify(withVideoAssociation(content,msg.message), BufferJSON.replacer)
+    raw_message: JSON.stringify(archivedContent, BufferJSON.replacer)
   },chatMeta.display_name,msg.key,historySnapshot,arrival&&!isHistorySync&&!editedTargetId&&!placeholder&&!msg.archiveUnavailable,
     noteEvent(sock,msg,chatMeta,noteArrival && !editedTargetId && !msg.archiveUnavailable &&
       !mediaObj?.contextInfo?.isForwarded && !(mediaObj?.contextInfo?.forwardingScore>0) &&
-      (contentType==='conversation' || contentType==='extendedTextMessage' || (mediaCategory && mediaObj?.caption))));
+      (contentType==='conversation' || contentType==='extendedTextMessage' ||
+        (mediaCategory && !isQualityChild(mediaObj,association) && (mediaObj?.caption || hasDownloadableMedia))),association,batch));
   if(alertInstance)inbox.arrival(chatMeta.chat_id,alertInstance,targetMsgId,notificationPreview(textContent,mediaCategory));
   if(fromMe&&!historySnapshot&&Date.now()/1000-dateParts.epochSeconds<180 && recovery.valid(chatMeta.chat_id)){
     const ctx=mediaObj?.contextInfo;const same=!ctx?.remoteJid||jidNormalizedUser(ctx.remoteJid)===chatMeta.chat_id;
@@ -3182,7 +3197,21 @@ photos.install(app);
 function sending(){return stopping||forwardBusy||outboundClaims.size||outboundRequests;}
 changes.install(app,{
   busy:sending,
-  expand:(chat,ids)=>[...new Set(ids.flatMap(id=>videoIds(chat,id)))],
+  expand(chat,ids,confirmed=[]) {
+    const pairs=[];
+    const targets=ids.flatMap(id=>{
+      const photo=photoPairs.lookup(chat,id);
+      if (!photo) return videoIds(chat,id);
+      const pair=[photo.base.msg_id,photo.hd.msg_id];
+      pairs.push(pair);
+      return pair;
+    });
+    // A new HD upload, or a second possible match, may have arrived while
+    // the confirmation was open. Never extend a deletion to an unseen photo.
+    if (JSON.stringify(confirmed)!==JSON.stringify(pairs))
+      throw Error('Photo versions changed. Reopen the chat and confirm the selection again.');
+    return [...new Set(targets)];
+  },
   remove(chat_id,incarnation,ids){
     const result=erasure.removeMessages(chat_id,incarnation,ids);
     const removed=new Set(ids);
@@ -3429,31 +3458,36 @@ const timelineColumns = `
       1.0 * json_extract(raw_message,'$.imageMessage.width') / json_extract(raw_message,'$.imageMessage.height')
     END
   END AS photo_ratio`;
-const annotateVideoPairs=videoPairLookup(db);
+const videos=videoPairLookup(db);
+const annotateMediaPairs=rows=>photoPairs.annotate(videos(rows));
 // A dual-upload bubble can straddle a page boundary. Require the same
 // verified association for both pinning and permanent deletion.
 function videoIds(chat_id,msg_id){
   const row=db.prepare("SELECT timestamp FROM messages WHERE chat_id=? AND msg_id=? AND media_category='Videos'")
     .get(chat_id,msg_id);
   if(!row)return [msg_id];
-  const parent=annotateVideoPairs([{chat_id,msg_id,media_category:'Videos'}])[0].video_pair?.parent;
+  const parent=videos([{chat_id,msg_id,media_category:'Videos'}])[0].video_pair?.parent;
   if(parent)return [parent,msg_id];
   const candidates=db.prepare(`SELECT chat_id,msg_id,media_category FROM messages
     WHERE chat_id=? AND timestamp BETWEEN ? AND ? AND media_category='Videos' LIMIT 65`)
     .all(chat_id,row.timestamp,row.timestamp+60);
   if(candidates.length<65){
-    const matches=annotateVideoPairs(candidates).filter(r=>r.video_pair?.parent===msg_id);
+    const matches=videos(candidates).filter(r=>r.video_pair?.parent===msg_id);
     if(matches.length===1)return [msg_id,matches[0].msg_id];
   }
   return [msg_id];
 }
 function decorateMessages(chatId, rows) {
-  const decorated = annotateVideoPairs(live.decorate(chatId, rows));
+  const decorated = annotateMediaPairs(live.decorate(chatId, rows));
   if (!decorated.length) return decorated;
   const contactIds = [];
   for (const m of decorated) {
     const tag=links.missing(chatId,m);
     if(tag)m.unassigned_tag=tag;
+    const inherited=links.inherited(chatId,m);
+    if (inherited) m.album_tags=inherited;
+    if (m.photo_pair?.parent===m.msg_id && m.text_content?.trimStart().startsWith('#'))
+      m.photo_review=links.review(chatId,m.msg_id)?.preview;
     if (m.msg_type === "contactMessage" || m.msg_type === "contactsArrayMessage") {
       contactIds.push(m.msg_id);
     }
@@ -3476,13 +3510,18 @@ app.post('/api/message-pin',(req,res)=>{
   let {msg_id,hd}=req.body||{};
   if (typeof pinned!=='boolean' || [chat_id,msg_id,incarnation].some(s=>typeof s!=='string'||!s||s.length>180)) return res.sendStatus(400);
   if (stmtGetChat.get(chat_id)?.incarnation!==incarnation) return res.status(409).json({error:'Chat changed. Reopen it to update pins.'});
-  // A dual-upload video is one bubble. Verify its relationship before saving
+  // A dual-upload attachment is one bubble. Verify its relationship before saving
   // both rows so Pinned keeps both playback and download choices.
-  if (hd===undefined) [msg_id,hd]=videoIds(chat_id,msg_id);
+  if (hd===undefined) {
+    const photo=photoPairs.lookup(chat_id,msg_id);
+    [msg_id,hd]=photo ? [photo.base.msg_id,photo.hd.msg_id] : videoIds(chat_id,msg_id);
+  }
   if (hd!==undefined) {
     if (typeof hd!=='string'||!hd||hd.length>180) return res.sendStatus(400);
-    const pair=annotateVideoPairs([{chat_id,msg_id:hd,media_category:'Videos'}])[0].video_pair;
-    if (pair?.parent!==msg_id) return res.status(409).json({error:'Video changed. Reopen it to update pins.'});
+    const pair=videos([{chat_id,msg_id:hd,media_category:'Videos'}])[0].video_pair;
+    const photo=!pair && photoPairs.lookup(chat_id,hd);
+    if (pair?.parent!==msg_id && !(photo && photo.hd.msg_id===hd && photo.base.msg_id===msg_id))
+      return res.status(409).json({error:'Attachment changed. Reopen it to update pins.'});
   }
   const changed=db.prepare('UPDATE messages SET message_pinned=? WHERE chat_id=? AND msg_id IN (?,?)').run(+pinned,chat_id,msg_id,hd??msg_id);
   if (!changed.changes) return res.status(404).json({error:'Message is no longer in the archive.'});
@@ -3971,7 +4010,7 @@ app.get("/api/recent-media", (req, res) => {
       LIMIT @limit
     `).all(params);
 
-    res.json(annotateVideoPairs(rows));
+    res.json(annotateMediaPairs(rows));
   } catch (err) {
     res.status(err instanceof RangeError ? 400 : 500).json({ error: err.message });
   }
@@ -3984,7 +4023,7 @@ function parseISTDateBound(dateStr, isEndOfDay = false) {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
-installUnifiedSearch(app,db,{dateBound:parseISTDateBound,documentNameColumn,annotateVideoPairs,spaceDetail});
+installUnifiedSearch(app,db,{dateBound:parseISTDateBound,documentNameColumn,annotateVideoPairs:annotateMediaPairs,spaceDetail});
 
 // --- BULK MULTI-MEDIA QUERY & ZERO-RAM STREAMING ZIP DOWNLOADER ---
 function buildBulkMediaFilter(query) {
@@ -4402,7 +4441,7 @@ app.get("/api/transcript", (req, res) => {
 
 // --- OUTBOUND WHATSAPP MESSAGING (TEXT, REPLIES, STREAMED ATTACHMENTS, NEW NUMBERS) ---
 const outboundClaims=new Map();
-async function ownSend(sock,jid,payload,options,commit){
+async function ownSend(sock,jid,payload,options,commit,batch){
   const id=generateMessageIDV2(sock.user?.id),slot={chat:canon(jid)};
   const token=operations.getStore()?.key||crypto.randomUUID();
   if(!db.prepare("INSERT OR IGNORE INTO send_operations VALUES(?,?,'uncertain',?)").run(token,identityTag(id),Date.now()).changes)
@@ -4424,7 +4463,7 @@ async function ownSend(sock,jid,payload,options,commit){
     let archived=false;
     try{
       if(!stmtCheckArchive.get(canon(jid),accepted.key.id))
-        await processIncomingMessage(sock,accepted,false,true,false,false,!payload.contextInfo?.isForwarded);
+        await processIncomingMessage(sock,accepted,false,true,false,false,!payload.contextInfo?.isForwarded,batch);
       archived=!!stmtCheckArchive.get(canon(jid),accepted.key.id);
       phase(archived?'archived':'accepted');
     }catch{console.warn('[Accepted send] Local archive incomplete');}
@@ -4661,6 +4700,8 @@ app.post("/api/send-media", async (req, res) => {
     const phoneParam = req.query.phone_number ? String(req.query.phone_number) : "";
     const rawOrigName = String(req.query.file_name || "attachment").replace(/[\x00-\x1F]/g, "").trim() || "attachment";
     const caption = typeof req.query.caption === "string" ? req.query.caption.trim() : "";
+    const batch=req.get('X-Archive-Album');
+    if (batch!==undefined && !/^[a-f0-9]{32}$/.test(batch)) return res.sendStatus(400);
     const replyToIdParam = req.query.reply_to_id ? String(req.query.reply_to_id) : "";
     const sendAs = String(req.query.send_as || "auto");
 
@@ -4700,14 +4741,14 @@ app.post("/api/send-media", async (req, res) => {
 
     if(res.destroyed||req.aborted)return;
     privateChats.checkSend(targetJid,req.query,replyToIdParam);
-    const result = await sendArchivedFile({targetJid,tmpUploadFile,origFileName,mimeType,caption,replyToIdParam,sendAs});
+    const result = await sendArchivedFile({targetJid,tmpUploadFile,origFileName,mimeType,caption,replyToIdParam,sendAs,batch});
     res.json({ok:true,chat_id:result.chat_id,msg_id:result.msg_id,message:result.message,archivePending:!!result.archivePending});
   } catch (err) {
     res.status(err.statusCode || 500).json({error:err.message || 'Failed to send attachment'});
   } finally {await fs.promises.rm(tmpUploadFile,{force:true}).catch(()=>{});}
 });
 
-async function sendArchivedFile({targetJid,tmpUploadFile,origFileName,mimeType,caption,replyToIdParam,sendAs,forwarded=false}) {
+async function sendArchivedFile({targetJid,tmpUploadFile,origFileName,mimeType,caption,replyToIdParam,sendAs,forwarded=false,batch}) {
     const forceDoc = sendAs === "document";
     let contentType;
     let mediaCategory;
@@ -4800,7 +4841,7 @@ async function sendArchivedFile({targetJid,tmpUploadFile,origFileName,mimeType,c
       file_name: built.finalFileName,
       mime_type: mimeType,
       raw_message: JSON.stringify(sentContent || sentMsg.message || {}, BufferJSON.replacer)
-    },chatMeta.display_name,sentMsg.key,false,false,noteEvent(sendingSocket,sentMsg,chatMeta,!forwarded));
+    },chatMeta.display_name,sentMsg.key,false,false,noteEvent(sendingSocket,sentMsg,chatMeta,!forwarded,null,batch));
 
     dirtyTranscripts.add(`${chatMeta.chat_id}|||${dateParts.yearMonth}`);
     triggerMediaCopy();
@@ -4820,7 +4861,7 @@ async function sendArchivedFile({targetJid,tmpUploadFile,origFileName,mimeType,c
     `).get(chatMeta.chat_id, sentMsg.key.id);
 
     return {ok:true,chat_id:chatMeta.chat_id,msg_id:sentMsg.key.id,message:savedRow||null};
-    });
+    },batch);
 }
 
 // A single explicitly selected recipient. Re-upload the archived bytes rather than

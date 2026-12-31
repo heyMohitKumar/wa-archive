@@ -612,6 +612,18 @@
     <label id="archive-action-label">New value<textarea id="archive-action-value" class="modal-textarea" rows="3"></textarea></label>
     <div class="drawer-actions"><button type="button" class="btn-ghost" id="archive-action-cancel">Cancel</button><button class="btn-secondary" id="archive-action-submit">Save</button></div>
   </form></dialog>
+  <dialog id="photo-review" aria-labelledby="photo-review-title">
+    <div class="forward-form">
+      <h2 id="photo-review-title"></h2>
+      <div id="photo-review-note"></div>
+      <div id="photo-review-items"></div>
+      <div class="forward-note" id="photo-review-status" role="status"></div>
+      <div class="drawer-actions">
+        <button type="button" class="btn-ghost" id="photo-review-cancel">Cancel</button>
+        <button type="button" class="btn-secondary" id="photo-review-apply">Apply hashtag</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="forward-dialog" aria-labelledby="forward-heading">
     <form id="forward-form" class="forward-form">
       <header><h2 id="forward-heading">Forward message</h2><button type="button" class="icon-btn" id="forward-close" aria-label="Close">✕</button></header>

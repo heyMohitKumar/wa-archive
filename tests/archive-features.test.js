@@ -24,7 +24,53 @@ import {
 import { createLiveChat } from '../live-chat.js';
 import { profileCache } from '../profile-cache.js';
 import { safeFolder } from '../erase-store.js';
-import { videoPairLookup } from '../video-pairs.js';
+import { photoPairLookup, videoPairLookup } from '../video-pairs.js';
+
+test('photo pairs use parent IDs or unique matching previews, never upload order or a repeat send',()=>{
+  const db=new DB(':memory:');
+  try {
+    db.exec(`CREATE TABLE messages(chat_id,msg_id,sender_jid,from_me,timestamp,media_category,
+      media_status,media_rel_path,text_content,reply_to_id,edited_at,revoked_at,raw_message,
+      PRIMARY KEY(chat_id,msg_id))`);
+    const put=db.prepare(`INSERT INTO messages VALUES('chat',?,?,1,?,'Photos','saved','p.jpg',?,null,null,null,?)`);
+    function add(id,role,thumb,ts,{sender='me',caption='',parent}={}) {
+      const imageMessage={contextInfo:{pairedMediaType:role},width:900,height:1200,jpegThumbnail:thumb?.repeat(36)};
+      const messageContextInfo=parent && {messageAssociation:{associationType:'HD_IMAGE_DUAL_UPLOAD',
+        parentMessageKey:{id:parent,remoteJid:'chat'}}};
+      put.run(id,sender,ts,caption,JSON.stringify({imageMessage,messageContextInfo}));
+    }
+    const pairs=photoPairLookup(db);
+    const pair=id=>pairs.lookup('chat',id);
+    add('hd-first',4,'a',104);
+    add('ordinary',0,'a',100);
+    add('unrelated',3,'a',100,{sender:'other'});
+    add('different',3,'b',100);
+    add('too-old',3,'a',1);
+    assert.equal(pair('hd-first'),undefined);
+    add('sd','SD_IMAGE_PARENT','a',100);
+    assert.equal(pair('sd').hd.msg_id,'hd-first');
+    assert.equal(pair('hd-first').base.msg_id,'sd');
+    add('second-sd',3,'a',101);
+    assert.equal(pair('hd-first'),undefined);
+    assert.equal(pair('sd'),undefined);
+    add('explicit','HD_IMAGE_CHILD',null,900,{parent:'second-sd'});
+    assert.equal(pair('explicit').base.msg_id,'second-sd');
+    assert.equal(pair('second-sd').hd.msg_id,'explicit');
+    add('missing-sd',3,null,101);
+    add('missing-hd',4,null,102);
+    assert.equal(pair('missing-hd'),undefined);
+    add('separate-sd',3,'x',111,{caption:'first'});
+    add('separate-hd',4,'x',112,{caption:'second'});
+    assert.equal(pair('separate-sd'),undefined);
+    add('third-sd',3,'y',111);
+    add('first-child',4,'y',112);
+    add('second-child',4,'y',113);
+    assert.equal(pair('third-sd'),undefined);
+    assert.equal(pair('first-child'),undefined);
+    db.exec("UPDATE messages SET edited_at=1 WHERE msg_id='explicit'");
+    assert.equal(pair('explicit'),undefined);
+  } finally {db.close();}
+});
 
 test('legacy dual uploads need one compatible parent and child even across result pages',()=>{
   const db=new DB(':memory:');

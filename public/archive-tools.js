@@ -122,10 +122,17 @@ window.archiveTools=function({state,toast,loadChats,loadDetails,renamedContact,r
     const chat=state.activeChat;
     if(busy||!chat||!rows.length)return;
     const ids=rows.map(m=>m.msg_id);
-    target={action:'messages',chat_id:chat.chat_id,incarnation:chat.incarnation,ids};
+    const pairs=new Map();
+    for (const {photo_pair:p} of state.messages) if (p) {
+      pairs.set(p.parent,[p.parent,p.hd]);
+      pairs.set(p.hd,[p.parent,p.hd]);
+    }
+    const photo_pairs=ids.map(id=>pairs.get(id)).filter(Boolean);
+    target={action:'messages',chat_id:chat.chat_id,incarnation:chat.incarnation,ids,photo_pairs};
     const count=ids.length===1?'this message':`${ids.length} messages`;
     $('archive-action-title').textContent=`Delete ${count} from “${chat.display_name||chat.chat_id}”?`;
     $('archive-action-note').textContent=`This permanently deletes ${count} and any attachments from your archive only. WhatsApp messages, quotes, independent Space copies and older backups are unchanged.`;
+    if (photo_pairs.length) $('archive-action-note').textContent+=' Both the standard and HD versions of each paired photo will be removed.';
     $('archive-action-label').hidden=true;value.required=false;value.value='';
     $('archive-action-submit').textContent='Delete permanently';
     $('archive-action-submit').classList.add('destructive');
@@ -156,7 +163,8 @@ window.archiveTools=function({state,toast,loadChats,loadDetails,renamedContact,r
         $('archive-action-cancel').disabled=true;
         $('archive-action-submit').textContent='Deleting…';
         const result=await post('/api/message-delete','message-delete',{
-          chat_id:t.chat_id,incarnation:t.incarnation,confirm:t.chat_id,ids:t.ids
+          chat_id:t.chat_id,incarnation:t.incarnation,confirm:t.chat_id,ids:t.ids,
+          ...(t.photo_pairs.length ? {photo_pairs:t.photo_pairs} : {})
         },AbortSignal.timeout(120000));
         if(!result.token)throw Error('Deletion not confirmed. Refresh the conversation.');
         dialog.close();

@@ -79,7 +79,7 @@ function describe(row) {
     conversation:row.display_name,timestamp:row.timestamp,file};
 }
 
-export function spaceSources(db, files, expected) {
+export function spaceSources(db, files, expected, photoPairs) {
   db.function('routed_text',{deterministic:true},routedText);
   // A physical message removal also retires the pointer within the same chat.
   db.exec(`CREATE TRIGGER IF NOT EXISTS space_message_removed AFTER DELETE ON messages
@@ -121,10 +121,20 @@ export function spaceSources(db, files, expected) {
     const s = origin.get(from);
     insert.run(to,s.chat,s.instance,s.message,s.snapshot,s.asset,s.hidden_tags);
   }
+  // Keep the caption and original link on the source message. A live
+  // reference can serve its higher-quality file once it has arrived.
+  function reference(s) {
+    const m=read.get(s.chat,s.instance,s.message);
+    if (m?.media_category!=='Photos' || m.revoked_at) return m;
+    const pair=photoPairs?.lookup(s.chat,s.message);
+    if (!pair || pair.base.msg_id!==s.message || pair.hd.media_status!=='saved') return m;
+    const hd=read.get(s.chat,s.instance,pair.hd.msg_id);
+    return {...hd,text_content:m.text_content,timestamp:m.timestamp};
+  }
   function detail(entry) {
     const s = origin.get(entry.id);
     if (!s) return;
-    const m = s.chat && !s.snapshot && read.get(s.chat,s.instance,s.message);
+    const m = s.chat && !s.snapshot && reference(s);
     const live = s.snapshot ? s.chat && present.get(s.chat,s.instance,s.message) : m && !m.revoked_at;
     entry.original = live ? {chat_id:s.chat,incarnation:s.instance,msg_id:s.message} : null;
     // The archive's storage label can contain the original caption.
@@ -150,7 +160,7 @@ export function spaceSources(db, files, expected) {
     const a = owned.get(id);
     if (a) return {info,asset:a};
     const s = origin.get(id);
-    return {info,row:read.get(s.chat,s.instance,s.message)};
+    return {info,row:reference(s)};
   }
   function fileChecks(id) {
     const item = file(id);

@@ -959,6 +959,153 @@ try {
   assert(!fs.readdirSync(MEDIA_TMP_DIR).some(name=>name.startsWith('forward_')));
 } finally {fs.writeFileSync(corruptPath,goodBytes);}
 console.log('PASS Space uploads, edited captions, corrupt media, partial progress and no duplicate send on retry');
+
+// Real Baileys album wrappers, without any real phone, files or socket.
+const pagesSpace=await privatePost({action:'create-space',name:'Pages',hashtag:'#pages'});
+const pageIds=Array.from({length:6},(_,i)=>'paper-'+i);
+function paper(id,i,{hd=false,album='album-one',parent=pageIds[i],caption='',forward=false,
+    peer=account,time=now-400,role=hd?4:3}={}) {
+  const imageMessage={...incoming('sample').message.imageMessage,width:hd?1440:960,height:hd?1920:1280,
+    jpegThumbnail:Buffer.alloc(96,i+1),caption,contextInfo:{pairedMediaType:role,isForwarded:forward}};
+  const key=hd?parent:album;
+  const messageContextInfo=key && {messageAssociation:{associationType:hd?10:1,
+    messageIndex:i,parentMessageKey:{id:key,fromMe:true,remoteJid:peer}}};
+  const envelope=proto.Message.fromObject({associatedChildMessage:{message:{imageMessage}},messageContextInfo});
+  return {...notesEvent(id,envelope),messageTimestamp:time};
+}
+const sdPages=pageIds.map((id,i)=>paper(id,i,{caption:i?'':'#Pages #Read Test pages',time:now-400+Math.floor(i/2)}));
+const hdPages=pageIds.map((id,i)=>paper('hq-'+id,i,{hd:true,caption:i?'':'#Pages #Read Test pages',time:now-397+Math.floor(i/2)}));
+const deltaNotes=async ids=>(await (await fetch(url+'/api/message-delta',{method:'POST',
+  headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:account,ids})})).json());
+await arrive(hdPages[0]);
+assert.equal(routed('hq-paper-0').length,0);
+for(const i of [3,1,4])await arrive(sdPages[i]);
+assert.equal(routed('paper-1').length,0);
+await arrive(paper('other-send',0,{album:'unrelated',role:0}));
+await arrive(paper('forwarded-page',0,{forward:true,role:0}));
+await arrive(paper('history-page',0,{role:0}),{frame:false,type:'append'});
+await arrive(paper('wrong-parent',0,{peer:jid,role:0}));
+await arrive(sdPages[0]);
+for(const i of [2,5])await arrive(sdPages[i],{type:'append'});
+for(const i of [5,3,1,2,4])await arrive(hdPages[i]);
+await idle();
+for (const id of ['other-send','forwarded-page','history-page','wrong-parent'])assert.deepEqual(routed(id),[]);
+for(const [i,id] of pageIds.entries()){
+  const refs=routed(id);
+  assert.deepEqual(new Set(refs.map(e=>e.space_id)),new Set([pagesSpace,reading]));
+  assert.equal(refs.length,2);
+  assert.equal(routed('hq-'+id).length,0);
+  assert.equal((await detailOf(refs[0].id)).source.text,i?'':'Test pages');
+  assert.equal(spaceSource.file(refs[0].id).row.msg_id,'hq-'+id);
+  assert.equal(row(id,account).text_content,i?'':'#Pages #Read Test pages');
+}
+for(const m of [...sdPages,...hdPages])await arrive(m);
+const paperRows=await deltaNotes([...pageIds,...pageIds.map(id=>'hq-'+id)]);
+assert.equal(paperRows.length,12);
+for(const m of paperRows){
+  const base=m.msg_id.replace(/^hq-/,'');
+  assert.deepEqual(m.photo_pair,{parent:base,hd:'hq-'+base,ready:true});
+  assert.deepEqual(m.album_tags,m.msg_id===base && base!=='paper-0'?['#pages','#read']:undefined);
+  assert(!m.raw_message&&!m.note_album&&!m.photo_review);
+}
+assert.equal(db.prepare('SELECT count(*) FROM space_entries WHERE space_id=?').pluck().get(pagesSpace),6);
+const lostPage=routed('paper-2').find(e=>e.space_id===pagesSpace);
+await privatePost({action:'delete-entry',entry_id:lostPage.id,version:1,confirm:lostPage.id});
+await arrive(sdPages[2]);
+await arrive(hdPages[2]);
+assert.equal(routed('paper-2').length,1);
+console.log('PASS six-photo album, delayed caption, out-of-order HD, original bytes, two tags, separate sends, history, forward, alias and replay');
+
+await arrive(paper('miss-lead',0,{album:'missed',caption:'#albumlink keep',role:0}));
+await arrive(paper('miss-part',1,{album:'missed',role:0}));
+const linkedSpace=await privatePost({action:'create-space',name:'Link album'});
+await privatePost({...bodyLink,msg_id:'miss-lead',hashtag:'#albumlink',space_id:linkedSpace});
+await arrive(paper('miss-late',2,{album:'missed',role:0}));
+for (const id of ['miss-lead','miss-part','miss-late']) assert.deepEqual(routed(id).map(e=>e.space_id),[linkedSpace]);
+await setting(linkedSpace,{hashtag:''});
+await privatePost({action:'create-space',name:'Changed tag',hashtag:'#albumlink'});
+await arrive(paper('different-owner',3,{album:'missed',role:0}));
+assert.deepEqual(routed('different-owner'),[]);
+const uploadBatch=async(album,caption='')=>{
+  const target={archive:await getScope(),chat_id:account,incarnation:noteOwner.incarnation,file_name:'item.png',caption};
+  return fetch(url+'/api/send-media?'+new URLSearchParams(target),{method:'POST',body:png,headers:{
+    'Content-Type':'application/octet-stream','X-Archive-Operation':freshKey(),'X-Archive-Album':album,'X-File-Mime':'image/png'}});
+};
+const composerAlbum=freshKey();
+assert.equal((await uploadBatch('invalid')).status,400);
+for(const caption of ['#pages caption','']){
+  const result=await uploadBatch(composerAlbum,caption);
+  assert.equal(result.status,200);
+  assert.equal(routed((await result.json()).msg_id)[0].space_id,pagesSpace);
+  assert.equal(sentFromSpaces.at(-1).payload.caption,caption || undefined);
+}
+assert.deepEqual(routed((await (await uploadBatch(freshKey())).json()).msg_id),[]);
+console.log('PASS explicit album linking, later tag reassignment and composer sends share one local batch without copying WhatsApp captions');
+
+// Simulate an older archive that retained both automatic references but
+// lost the media associations. No old entries change on read or replay.
+const oldPages=pageIds.map((_,i)=>'legacy-page-'+i);
+for (const hd of [false,true])for(const i of hd?[3,1,0,5,4,2]:[0,1,2,3,4,5]){
+  await arrive(paper((hd?'hd-':'')+oldPages[i],i,{hd,album:null,parent:null,
+    caption:i?'':'#pages First',time:now-120+(hd?3:0)+Math.floor(i/2)}));
+}
+await idle();
+const extraId=crypto.randomUUID();
+db.prepare(`INSERT INTO space_entries(id,space_id,kind,text,created_at) VALUES(?,?,'reference','',?)`).run(extraId,pagesSpace,Date.now());
+db.prepare('INSERT INTO space_sources(entry_id,chat,instance,message,hidden_tags) VALUES(?,?,?,?,?)')
+  .run(extraId,account,noteOwner.incarnation,'hd-'+oldPages[0],'["#pages"]');
+const manualExtra=await privatePost({action:'save-message',chat_id:account,incarnation:noteOwner.incarnation,
+  space_id:pagesSpace,msg_id:'hd-'+oldPages[0],note:'Keep me'});
+const previewOld=async()=>(await deltaNotes([oldPages[0]]))[0].photo_review;
+const oldPlan=await previewOld();
+assert.deepEqual(oldPlan.ids,oldPages);
+assert.equal(oldPlan.duplicate,true);
+const applyPlan={action:'apply-photo-tag',chat_id:account,incarnation:noteOwner.incarnation,
+  msg_id:oldPages[0],confirm:oldPlan.confirm};
+assert.equal((await noteRequest({...applyPlan,confirm:'0'.repeat(64)})).status,409);
+assert.equal((await noteRequest({...applyPlan,incarnation:'stale'})).status,409);
+db.prepare('UPDATE space_entries SET pinned=1 WHERE id=?').run(extraId);
+assert.equal(await previewOld(),undefined);
+assert.equal((await noteRequest(applyPlan)).status,409);
+db.prepare('UPDATE space_entries SET pinned=0 WHERE id=?').run(extraId);
+assert.equal(routed('hd-'+oldPages[0]).length,1);
+assert.equal(routed(oldPages[1]).length,0);
+const planKey=freshKey();
+assert.equal((await noteRequest(applyPlan,planKey)).status,200);
+assert.equal((await noteRequest(applyPlan,planKey)).status,200);
+assert.equal((await noteRequest(applyPlan)).status,409);
+assert.equal(await previewOld(),undefined);
+assert.deepEqual((await deltaNotes([oldPages[1]]))[0].album_tags,['#pages']);
+for(const id of oldPages){
+  assert.equal(routed(id).length,1);
+  assert.equal(routed('hd-'+id).length,0);
+  assert(row(id,account)&&row('hd-'+id,account));
+}
+assert.equal((await detailOf(manualExtra)).text,'Keep me');
+assert.equal(db.pragma('integrity_check',{simple:true}),'ok');
+assert.deepEqual(db.pragma('foreign_key_check'),[]);
+console.log('PASS older six-pair review needs confirmation, refuses changes, preserves manual entries, archived files and retry safety');
+const photoParams=new URLSearchParams({chat_id:account,category:'Photos',limit:100});
+for (const route of ['search','recent-media','messages']){
+  const rows=await (await fetch(url+'/api/'+route+'?'+photoParams)).json();
+  const pairRows=rows.filter(m=>m.msg_id?.includes('legacy-page-'));
+  assert.equal(pairRows.length,12);
+  assert.equal(new Set(pairRows.map(m=>m.photo_pair.parent)).size,6);
+}
+const pinPhoto=async(pinned)=>fetch(url+'/api/message-pin',{method:'POST',
+  headers:{'Content-Type':'application/json','X-Archive-Action':'message-pin'},
+  body:JSON.stringify({chat_id:account,incarnation:noteOwner.incarnation,msg_id:'paper-5',pinned})});
+assert.equal((await pinPhoto(true)).status,200);
+for (const mid of ['paper-5','hq-paper-5'])
+  assert.equal(db.prepare('SELECT message_pinned FROM messages WHERE msg_id=?').pluck().get(mid),1);
+assert.equal((await pinPhoto(false)).status,200);
+assert.equal((await eraseSelection(account,['paper-5'])).status,409);
+assert.equal((await eraseSelection(account,['paper-5'],{photo_pairs:[['paper-5','hq-paper-4']]})).status,409);
+assert(row('paper-5',account) && row('hq-paper-5',account));
+assert.equal((await eraseSelection(account,['paper-5'],{photo_pairs:[['paper-5','hq-paper-5']]})).status,200);
+assert(!row('paper-5',account) && !row('hq-paper-5',account));
+assert(row('paper-4',account) && row('hq-paper-4',account));
+console.log('PASS matching pairs in timeline, Vault, search and pins; archive-only removal requires both confirmed photo IDs');
 activeSocket.end();
 process.exit(0);
 '''

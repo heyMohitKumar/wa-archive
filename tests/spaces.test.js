@@ -16,7 +16,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {migrateSpaces, validateSpaces} from '../spaces.js';
 import {validateUnifiedIndex} from '../search-index.js';
-import {noteRouter,normalizeTag,routedText} from '../space-routing.js';
+import {albumKey,noteRouter,normalizeTag,routedText} from '../space-routing.js';
 
 const beforeRouting = `DROP TABLE space_routes; DROP INDEX spaces_recent;
   ALTER TABLE spaces DROP COLUMN last_used; ALTER TABLE space_sources DROP COLUMN hidden_tags;
@@ -407,6 +407,47 @@ test('G: normalized whole tokens and the original routing decision survive delet
     restored.exec('DROP TABLE space_routes');
     assert.throws(()=>validateSpaces(restored,true),/Incomplete/);
   } finally {restored.close();}
+});
+
+test('Notes album membership survives restart and isolates other sends, paused routes and retained saves',async t=>{
+  const dir=await fixture(t), file=path.join(dir,'album.sqlite');
+  const chat={chat_id:'self',incarnation:'one'};
+  const album=albumKey(chat,'whatsapp','a');
+  function arrive(db,id,kind,text='',key=album,fresh=true) {
+    db.prepare(`INSERT OR IGNORE INTO messages(chat_id,msg_id,media_category,text_content)
+      VALUES('self',?,?,?)`).run(id,kind,text);
+    return db.transaction(noteRouter(db))(chat,{msg_id:id,text_content:text},fresh,key);
+  }
+  let db=new Database(file);
+  try {
+    migrateSpaces(db);
+    db.exec(`CREATE TABLE messages(chat_id,msg_id,media_category,text_content,note_album,
+      timestamp INTEGER DEFAULT 10,from_me INTEGER DEFAULT 1,edited_at,revoked_at,PRIMARY KEY(chat_id,msg_id));
+      INSERT INTO spaces(id,name,created_at,activity,hashtag) VALUES('read','Read',1,1,'#read');
+      INSERT INTO space_entries(id,space_id,kind,text,created_at) VALUES('kept','read','reference','My annotation',1);
+      INSERT INTO space_sources(entry_id,chat,instance,message) VALUES('kept','self','one','manual')`);
+    for(const id of ['manual','before','revoked']) assert.equal(arrive(db,id,'Photos'),false);
+    db.exec(`UPDATE messages SET revoked_at=7 WHERE msg_id='revoked'`);
+    assert.equal(arrive(db,'historical','Videos','',album,false),false);
+    assert.equal(arrive(db,'standalone','Photos','',null),false);
+    assert.equal(arrive(db,'other','Photos','',albumKey(chat,'composer','a')),false);
+    assert.equal(arrive(db,'recreated','Photos','',albumKey({...chat,incarnation:'two'},'whatsapp','a')),false);
+    db.close();
+    db=new Database(file);
+    assert.equal(arrive(db,'caption','Videos','#read Chapter'),true);
+    assert.equal(arrive(db,'after','Documents','Page three'),true);
+    db.exec(`UPDATE spaces SET archived=1 WHERE id='read'`);
+    assert.equal(arrive(db,'paused','Photos'),false);
+    db.exec(`UPDATE spaces SET archived=0 WHERE id='read'`);
+    assert.equal(arrive(db,'paused','Photos'),false);
+    assert.deepEqual(db.prepare('SELECT message FROM space_sources ORDER BY message').pluck().all(),
+      ['after','before','caption','manual']);
+    assert.equal(db.prepare("SELECT text FROM space_entries WHERE id='kept'").pluck().get(),'My annotation');
+    assert.equal(arrive(db,'caption','Videos','#read Chapter'),false);
+    db.exec("UPDATE messages SET text_content='#read changed',edited_at=11 WHERE msg_id='caption'");
+    assert.equal(arrive(db,'late','Photos'),false);
+    validateSpaces(db);
+  } finally {if(db.open)db.close();}
 });
 
 // All bytes are generated here. The tag at the end catches truncated transfers.
