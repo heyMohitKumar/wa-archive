@@ -1255,6 +1255,9 @@ a:hover {
 [data-lightbox-path][data-photo-state="failed"]::after {
   content: "Photo unavailable · Tap to retry";
 }
+[data-lightbox-path][data-photo-state="failed"]:has(img[data-full])::after {
+  content: "Preview unavailable · Tap to open HD";
+}
 .att-sticker-btn {
   display: inline-block;
   padding: 0;

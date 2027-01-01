@@ -46,7 +46,9 @@ The last full backup timestamp advances only after both database copies and the 
 
 WhatsApp dual-upload videos share one player in chat, search and Files Vault. The browser chooses HD when supported and falls back to the compatible version if HEVC is unavailable or opens as audio only. Both downloads are available. Grouping is display-only: the archive retains both message IDs, original files and transcript links, without transcoding. Older uploads without a parent key require complementary WhatsApp video markers and an unambiguous match; timestamps alone never group videos.
 
-WhatsApp can also send a standard and an HD file for a single photo. Chat, search and Files Vault show a verified pair as one photo. Scrolling uses the standard image. Tap a loaded preview to see it immediately while the viewer loads HD. Zoom and rotation stay in place when HD is ready. If HD fails, the preview stays visible; reopen to retry. The viewer's download uses HD when available. The archive keeps both files, message IDs and transcript links. File counts and full exports can therefore include both versions. Older pairs require WhatsApp's standard/HD markers, a unique matching thumbnail, compatible dimensions and the same sender and conversation. Ambiguous pairs stay separate.
+WhatsApp can also send a standard and an HD file for a single photo. Chat, search and Files Vault show a verified pair as one photo. Scrolling uses the standard image, and chat refreshes keep it on screen. If the standard image fails, the app retries once, then shows a smaller preview if available or offers **Tap to open HD**. Opening the viewer or downloading the photo requests HD. The viewer shows a loaded preview immediately and preserves zoom and rotation when HD is ready. If HD fails, the preview stays visible; reopen to retry.
+
+The archive keeps both files, message IDs and transcript links. File counts and full exports can therefore include both versions. Older pairs require WhatsApp's standard/HD markers, a unique matching thumbnail, compatible dimensions and the same sender and conversation. Ambiguous pairs stay separate.
 
 ## Private Spaces release candidate
 

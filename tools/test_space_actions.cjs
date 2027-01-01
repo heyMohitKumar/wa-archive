@@ -804,6 +804,13 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
       const preview={ids,tag:'#pages',name:'Pages',duplicate:true,confirm:'1'.repeat(64)};
       window.photoFetches=[];
       window.hdRequests={};
+      const canvas=document.createElement('canvas');
+      canvas.width=32;canvas.height=24;
+      const arrival=canvas.toDataURL('image/jpeg').split(',')[1];
+      window.previewWidths=[];
+      document.addEventListener('load',e=>{
+        if(e.target.matches?.('#msg-sd5 .att-photo-btn img'))previewWidths.push(e.target.naturalWidth);
+      },true);
       const src=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
       Object.defineProperty(HTMLImageElement.prototype,'src',{...src,set(url){
         src.set.call(this,String(url).includes('/api/media?')?'/icon-192.png':url);
@@ -812,6 +819,10 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
         if (String(p).startsWith('/api/media?')){
           const mid=new URL(p,location.href).searchParams.get('mid');
           photoFetches.push(mid);
+          const first=photoFetches.indexOf(mid)===photoFetches.length-1;
+          if(mid==='sd6'||(first&&mid==='sd5'))throw Error('Offline');
+          if(mid==='sd7'||(first&&mid==='sd4'))return new Response('broken',{headers:{'Content-Type':'image/jpeg'}});
+          if(mid==='sd8')await new Promise(resolve=>{window.releaseStandard=resolve;});
           if(mid.startsWith('hd')){
             const response=await new Promise(resolve=>{hdRequests[mid]=resolve;});
             if(response==='offline')throw Error('Offline');
@@ -832,9 +843,12 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
             return {...base,msg_id:id,_rowid:900+i+(hd?6:0),media_category:'Photos',msg_type:'imageMessage',
               media_status:'saved',file_name:id+'.png',media_rel_path:'demo/'+id+'.png',from_me:1,
               text_content:i?'':'#pages One',photo_review:!i&&!hd?preview:null,
+              arrival_preview:(i===5&&hd || (i===6||i===8)&&!hd)?arrival:null,
               album_tags:i&&!hd?['#pages']:null,
               photo_pair:i%2===+hd?{parent:'sd'+i,hd:'hd'+i,ready:true}:null};
           }
+          // Also cover a page containing only the HD child or only the parent.
+          if(window.failedPreviews)return Response.json([page(6,false),page(6,true),page(7,true),page(8,false)]);
           return Response.json([...ids.map((_,i)=>page(i,false)),...[4,2,0,5,3,1].map(i=>page(i,true))]);
         }
         return res;
@@ -852,7 +866,20 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
       await evaluate(element(selector)+".scrollIntoView({block:'center',behavior:'instant'})");
       await wait(element(selector)+'.naturalWidth===192');
     }
-    assert.deepEqual(await evaluate('photoFetches.slice().sort()'),['sd0','sd1','sd2','sd3','sd4','sd5']);
+    const expectedRequests=['sd0','sd1','sd2','sd3','sd4','sd4','sd5','sd5'];
+    assert.deepEqual(await evaluate('photoFetches.slice().sort()'),expectedRequests);
+    assert.deepEqual(await evaluate('previewWidths'),[192]);
+    // Force a timeline redraw and check that the loaded image survives the
+    // replacement of the surrounding row without a placeholder or another load.
+    await evaluate(`window.beforeRefresh=${element('#msg-sd5 .att-photo-btn img')};
+      window.oldRow=${element('#msg-sd5')};void 0`);
+    await click('#chat-category-strip [data-cat="All"]');
+    await wait('!oldRow.isConnected');
+    assert(await evaluate(`beforeRefresh===${element('#msg-sd5 .att-photo-btn img')} &&
+      beforeRefresh.naturalWidth===192 && !beforeRefresh.parentElement.dataset.photoState`));
+    assert.deepEqual(await evaluate('photoFetches.slice().sort()'),expectedRequests);
+    assert.deepEqual(await evaluate('previewWidths'),[192]);
+    console.log('PASS standard preview survives refresh, skips arrival swap, retries one network and one decode failure');
     const lightbox=element('#lightbox-img');
     const previewMatches=id=>`${lightbox}.src===${element('#msg-sd'+id+' img')}.src && ${lightbox}.naturalWidth===192`;
     const openPhoto=async id=>{
@@ -915,6 +942,33 @@ module.exports = async function exercise({url,env,call,evaluate,wait,click,visib
     await closed();
     assert.deepEqual(await evaluate('window.photoBody'),{action:'apply-photo-tag',chat_id:direct,
       incarnation:directID,msg_id:'sd0',confirm:'1'.repeat(64)});
+    await evaluate('window.failedPreviews=true;window.photoFetches=[];void 0');
+    await click('#chat-category-strip [data-cat="All"]');
+    await wait("typeof releaseStandard==='function'");
+    assert(!await evaluate(element('#msg-sd8 img')+".hasAttribute('src')"));
+    assert(!await evaluate("photoFetches.some(id=>id.startsWith('hd'))"));
+    await tap('#msg-sd8 .att-photo-btn');
+    await wait(lightbox+'.naturalWidth===32 && typeof hdRequests.hd8==="function"');
+    await evaluate("releaseStandard();hdRequests.hd8('ok')");
+    await wait(lightbox+'.naturalWidth===512');
+    await click('#btn-close-lightbox');
+    await wait(element('#msg-sd8 img')+'.naturalWidth===192');
+    await evaluate(element('#msg-sd6')+".scrollIntoView({block:'center',behavior:'instant'})");
+    await wait(element('#msg-sd6 img')+'.naturalWidth===32');
+    await wait(element('#msg-hd7 .att-photo-btn')+".dataset.photoState==='failed'");
+    assert.deepEqual(await evaluate('photoFetches.slice().sort()'),['hd8','sd6','sd6','sd7','sd7','sd8']);
+    await tap('#msg-sd6 .att-photo-btn');
+    await wait(lightbox+'.naturalWidth===32 && typeof hdRequests.hd6==="function"');
+    await evaluate("hdRequests.hd6('ok')");
+    await wait(lightbox+'.naturalWidth===512');
+    await click('#btn-close-lightbox');
+    await tap('#msg-hd7 .att-photo-btn');
+    await wait("typeof hdRequests.hd7==='function'");
+    await evaluate("hdRequests.hd7('ok')");
+    await wait(lightbox+'.naturalWidth===512');
+    await click('#btn-close-lightbox');
+    assert.deepEqual(await evaluate("photoFetches.filter(id=>id.startsWith('hd'))"),['hd8','hd6','hd7']);
+    console.log('PASS mobile paired previews: early tap, fallback after one retry, unavailable preview and HD only on demand');
     await size(1280);
     await call('Page.navigate',{url:url+'/'});
     await visible('.chat-item[data-chat-id="'+direct+'"]');

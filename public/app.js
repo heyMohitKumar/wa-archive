@@ -1024,11 +1024,9 @@
 
     if (m.media_category === "Photos") {
       const arrival=standard.arrival_preview || m.arrival_preview;
-      const preview=arrival&&!originals.has(photoPreviewUrl(standard,viewUrl))
-        ? `src="data:image/jpeg;base64,${escapeHtml(arrival)}"` : '';
       return `
         <button type="button" ${photoAlias} class="att-photo-btn" data-lightbox-path="${escapeHtml(m.media_rel_path)}" data-lightbox-drive="${escapeHtml(driveUrl)}" data-lightbox-title="${escapeHtml(m.file_name || "Photo")}" data-lightbox-sub="${escapeHtml(formatFullDate(m.timestamp) + " " + formatTime(m.timestamp))}">
-          <img ${preview} ${photoSources(standard,viewUrl)} data-ratio="${Number.isFinite(m.photo_ratio)&&m.photo_ratio>0?m.photo_ratio:''}" alt="${escapeHtml(m.file_name || "Photo")}" decoding="async" />
+          <img ${photoSources(standard,viewUrl,arrival)} data-ratio="${Number.isFinite(m.photo_ratio)&&m.photo_ratio>0?m.photo_ratio:''}" alt="${escapeHtml(m.file_name || "Photo")}" decoding="async" />
         </button>
       `;
     }
@@ -1225,15 +1223,27 @@
       if(!img.isConnected)return;
       if(originals.get(url)?.src===img.src)discardOriginal(url);
       if(img.src.startsWith('data:')&&img.naturalWidth)return;
-      // An unavailable standard file must not hide a usable HD original.
-      if(img.dataset.full && img.dataset.full!==url){
-        img.dataset.original=img.dataset.full;
-        delete img.dataset.full;
-        return showOriginal(img,priority);
+      // Retry a paired preview once through the visibility/concurrency queue.
+      // A failed standard image never promotes the HD file into the scroller.
+      if(img.dataset.full && !img.dataset.retried){
+        img.dataset.retried='1';
+        img.onload=img.onerror=null;
+        img.removeAttribute('src');
+        setTimeout(()=>{
+          if(!img.isConnected)return;
+          delete img.dataset.requested;
+          schedulePreviews();
+        },400);
+        return;
+      }
+      if(img.dataset.arrival){
+        const fallback=img.dataset.arrival;
+        delete img.dataset.arrival;
+        return display(fallback);
       }
       img.parentElement.dataset.photoState='failed';
     };
-    originalImage(url,priority,messagesListEl.contains(img)).then(src=>{
+    function display(src){
       if(!img.isConnected)return;
       img.onload=()=>{
         if(!img.isConnected)return;
@@ -1244,11 +1254,13 @@
           sizePhoto(img,ratio);
           if(atBottom)vp.scrollTop=vp.scrollHeight;
         }
+        delete img.dataset.retried;
         delete img.parentElement.dataset.photoState;
       };
       img.onerror=fail;
       img.src=src;
-    },fail);
+    }
+    originalImage(url,priority,messagesListEl.contains(img)).then(display,fail);
   }
   function pumpPreviews(){
     previewFrame=0;
@@ -1285,9 +1297,11 @@
       if(distant){
         // Warm compressed bytes only. Decoding full photos far off screen
         // costs several MiB per image, especially on a phone.
-        if(!originals.has(url)&&!downloads.has(url)&&!img.dataset.warmed){
+        if(!originals.has(url)&&!downloads.has(url)&&!img.dataset.warmed&&!img.dataset.retried){
           img.dataset.warmed='1';
-          originalImage(url,'low',true).catch(()=>{});
+          originalImage(url,'low',true).catch(()=>{
+            if(img.dataset.full && !img.dataset.requested)img.dataset.retried='1';
+          });
         }
         continue;
       }
@@ -1297,9 +1311,9 @@
   }
   function watchPreviews(root){
     previewObservers.get(root)?.disconnect();
-    const recent=new Set();
+    const recent=new Map();
     for(const [img,owner] of waitingImages)if(owner===root){
-      if(img.naturalWidth&&originals.has(img.dataset.original))recent.add(img.dataset.original);
+      if(img.naturalWidth&&originals.has(img.dataset.original))recent.set(img.dataset.original,img);
       waitingImages.delete(img);
     }
     const timeline=root===messagesViewportEl,network=navigator.connection;
@@ -1330,9 +1344,23 @@
     },{root,rootMargin:network?.saveData?'120px 0px':warm?'6000px 0px':'1200px 0px'});
     previewObservers.set(root,observer);
     for(const img of root.querySelectorAll('img[data-original]')){
+      // A refresh rebuilds the message rows. Keep the decoded image in the
+      // new button only while the exact standard file is still in our cache.
+      const prior=recent.get(img.dataset.original);
+      if(timeline && img.dataset.full && prior?.complete && !prior.isConnected &&
+         prior.currentSrc===originals.get(img.dataset.original)?.src){
+        prior.alt=img.alt;
+        prior.dataset.full=img.dataset.full;
+        prior.dataset.ratio=img.dataset.ratio;
+        img.replaceWith(prior);
+        sizePhoto(prior,prior.naturalWidth/prior.naturalHeight);
+        waitingImages.set(prior,root);
+        observer.observe(prior);
+        continue;
+      }
       if(!img.hasAttribute('src'))img.parentElement.dataset.photoState='loading';
       if(img.dataset.ratio)sizePhoto(img,Number(img.dataset.ratio));
-      if(recent.has(img.dataset.original)){
+      if(prior){
         img.dataset.requested='1';
         showOriginal(img,'auto');
       }
@@ -2626,16 +2654,22 @@
     if(m.chat_id&&m.msg_id){params.set('chat',m.chat_id);params.set('mid',m.msg_id);}
     return '/api/media?'+params;
   }
-  // The scroller decodes only the standard upload. The viewer and download
-  // keep the HD identity, including when only the parent is on this page.
-  function photoPreviewUrl(m,full){
-    return m.media_status==='saved' && m.photo_pair?.ready && m.msg_id===m.photo_pair.parent
-      ? fileMediaUrl(m) : full;
-  }
-  function photoSources(m,full){
-    const preview=photoPreviewUrl(m,full);
-    return `data-original="${escapeHtml(preview)}"`+
-      (preview===full?'':` data-full="${escapeHtml(full)}"`);
+  function photoSources(m,full,arrival){
+    const pair=m.photo_pair;
+    let preview=full;
+    // Pagination and filtered views can return either side of a verified pair.
+    if(pair && (pair.ready || m.photoChild?.media_status==='saved')){
+      if(m.msg_id===pair.parent)preview=fileMediaUrl(m);
+      else if(m.msg_id===pair.hd)preview='/api/media?'+new URLSearchParams({chat:m.chat_id,mid:pair.parent});
+    }
+    let attrs=`data-original="${escapeHtml(preview)}"`;
+    if(preview!==full)attrs+=` data-full="${escapeHtml(full)}"`;
+    // A smaller arrival preview would flash before the standard photo.
+    // Keep it for an early tap or a failed preview instead.
+    if(arrival&&!originals.has(preview)){
+      attrs+=` ${preview===full?'src':'data-arrival'}="data:image/jpeg;base64,${escapeHtml(arrival)}"`;
+    }
+    return attrs;
   }
   function openLightbox(relPath, title, sub, driveUrl = "") {
     profilePhotoReqSeq++;
@@ -2648,7 +2682,7 @@
         path: el.dataset.lightboxPath,
         directUrl:img?.dataset.full || img?.dataset.original || img?.getAttribute('src') || undefined,
         previewUrl:img?.dataset.full ? img.dataset.original : undefined,
-        arrival:img?.src.startsWith('data:') ? img.src : undefined,
+        arrival:img?.src.startsWith('data:') ? img.src : img?.dataset.arrival,
         drive: el.dataset.lightboxDrive || "",
         title: el.dataset.lightboxTitle || "Image",
         sub: el.dataset.lightboxSub || ""
